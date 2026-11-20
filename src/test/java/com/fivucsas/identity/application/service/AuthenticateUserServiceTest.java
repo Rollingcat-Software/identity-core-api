@@ -1223,6 +1223,91 @@ class AuthenticateUserServiceTest {
         }
 
         @Test
+        @DisplayName("beginIdentifierLogin_WhenTenantHasALoginFlow_ShouldProbeEnrollmentsOutsideAnyTransaction")
+        void beginIdentifierLogin_WhenTenantHasALoginFlow_ShouldProbeEnrollmentsOutsideAnyTransaction() {
+            UUID tenantId = UUID.randomUUID();
+            User user = tenantUser(tenantId);
+            var emailOtp = method(com.fivucsas.identity.domain.model.auth.AuthMethodType.EMAIL_OTP, false);
+            var loginFlow = flow(tenantId, step(1, emailOtp));
+            when(configDrivenLoginPolicy.isEnabledFor(tenantId)).thenReturn(true);
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    eq(tenantId), eq(com.fivucsas.identity.domain.model.auth.OperationType.APP_LOGIN)))
+                    .thenReturn(Optional.of(loginFlow));
+            List<String> calls = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                calls.add("accountGate:" + transactionManager.openTransactions());
+                return null;
+            }).when(loginAccountStateGuard).enforceLoginAllowed(eq(user), eq("test@example.com"), eq("1.1.1.1"),
+                    any(com.fivucsas.identity.application.service.transaction.DeferredEffects.class));
+            when(enrollmentHealthService.validateEnrollments(user.getId())).thenAnswer(invocation -> {
+                calls.add("probe:" + transactionManager.openTransactions());
+                return java.util.Map.of();
+            });
+            when(mfaSessionRepository.save(any())).thenAnswer(invocation -> {
+                calls.add("session:" + transactionManager.openTransactions());
+                return invocation.getArgument(0);
+            });
+
+            AuthenticationResponse response = authenticateUserService.beginIdentifierLogin(
+                    "test@example.com", null, "1.1.1.1", "ua");
+
+            assertThat(response.isMfaRequired()).isTrue();
+            assertThat(calls).containsExactly("accountGate:1", "probe:0", "session:1");
+            assertThat(transactionManager.events()).containsExactly("begin", "commit", "begin", "commit");
+        }
+
+        @Test
+        @DisplayName("beginIdentifierLogin_WhenTenantMismatches_ShouldAuditAfterTheTransactionRolledBack")
+        void beginIdentifierLogin_WhenTenantMismatches_ShouldAuditAfterTheTransactionRolledBack() {
+            User user = tenantUser(UUID.randomUUID());
+            OAuth2Client otherTenantClient = OAuth2Client.builder().clientId("other-client").clientName("Other")
+                    .tenant(Tenant.builder().id(UUID.randomUUID()).name("Other").status(TenantStatus.ACTIVE).build())
+                    .build();
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(oAuth2ClientRepository.findByClientId("other-client")).thenReturn(Optional.of(otherTenantClient));
+            List<Integer> openWhileAuditing = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                openWhileAuditing.add(transactionManager.openTransactions());
+                return null;
+            }).when(auditLogPort).logAuthenticationFailed(any(), any(), any());
+
+            assertThatThrownBy(() -> authenticateUserService.beginIdentifierLogin(
+                    "test@example.com", "other-client", "1.1.1.1", "ua"))
+                    .isInstanceOf(TenantMismatchException.class);
+
+            assertThat(openWhileAuditing).containsExactly(0);
+            assertThat(transactionManager.events()).containsExactly("begin", "rollback");
+            verify(auditLogPort).logAuthenticationFailed("test@example.com", "1.1.1.1",
+                    "Tenant mismatch for OAuth client other-client");
+            verify(enrollmentHealthService, never()).validateEnrollments(any());
+        }
+
+        @Test
+        @DisplayName("checkTenantEligibility_WhenTenantMismatches_ShouldAuditAfterTheTransactionRolledBack")
+        void checkTenantEligibility_WhenTenantMismatches_ShouldAuditAfterTheTransactionRolledBack() {
+            User user = tenantUser(UUID.randomUUID());
+            OAuth2Client otherTenantClient = OAuth2Client.builder().clientId("other-client").clientName("Other")
+                    .tenant(Tenant.builder().id(UUID.randomUUID()).name("Other").status(TenantStatus.ACTIVE).build())
+                    .build();
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(oAuth2ClientRepository.findByClientId("other-client")).thenReturn(Optional.of(otherTenantClient));
+            List<Integer> openWhileAuditing = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                openWhileAuditing.add(transactionManager.openTransactions());
+                return null;
+            }).when(auditLogPort).logAuthenticationFailed(any(), any(), any());
+
+            assertThatThrownBy(() -> authenticateUserService.checkTenantEligibility("test@example.com", "other-client"))
+                    .isInstanceOf(TenantMismatchException.class);
+
+            assertThat(openWhileAuditing).containsExactly(0);
+            assertThat(transactionManager.events()).containsExactly("begin", "rollback");
+            verify(auditLogPort).logAuthenticationFailed("test@example.com", null,
+                    "Tenant mismatch for OAuth client other-client");
+        }
+
+        @Test
         @DisplayName("execute_WhenIdentifierFirstLayer1VerifiesNoFactor_ShouldNotResetTheStrikeCounter")
         void execute_WhenIdentifierFirstLayer1VerifiesNoFactor_ShouldNotResetTheStrikeCounter() {
             UUID tenantId = UUID.randomUUID();

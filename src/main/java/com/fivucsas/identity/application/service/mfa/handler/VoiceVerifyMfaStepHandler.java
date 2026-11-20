@@ -28,6 +28,12 @@ public class VoiceVerifyMfaStepHandler implements VerifyMfaStepHandler {
         return AuthMethodType.VOICE;
     }
 
+    /** Matches against the biometric-processor over HTTP. */
+    @Override
+    public boolean callsRemoteService() {
+        return true;
+    }
+
     @Override
     public MfaStepResult verify(MfaSession session, User user, Map<String, Object> data) {
         // Cache user-id once to keep the entity.User boundary surface

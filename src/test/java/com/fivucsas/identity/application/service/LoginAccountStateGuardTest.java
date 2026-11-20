@@ -20,7 +20,9 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -39,7 +41,7 @@ class LoginAccountStateGuardTest {
         guard = new LoginAccountStateGuard(userRepository, auditLogPort, new TransactionRunner(transactionManager));
         user = User.builder().id(UUID.randomUUID()).email("u@example.com")
                 .firstName("A").lastName("B").status(UserStatus.ACTIVE).failedLoginAttempts(0).build();
-        when(userRepository.findById(user.getId())).thenReturn(Optional.of(user));
+        lenient().when(userRepository.findById(user.getId())).thenReturn(Optional.of(user));
     }
 
     @Test
@@ -72,5 +74,65 @@ class LoginAccountStateGuardTest {
         assertThat(user.isLocked()).isTrue();
         verify(auditLogPort).logAuthenticationFailed(eq("u@example.com"), eq("10.0.0.1"),
                 eq("Account locked after " + LoginAccountStateGuard.MAX_FAILED_ATTEMPTS + " failed attempts"));
+    }
+
+    @Test
+    void enforceLoginAllowed_WhenAccountIsLocked_ShouldAuditAfterTheCallersTransactionEnded() {
+        user.lockAccount(LoginAccountStateGuard.LOCKOUT_DURATION);
+        List<Integer> openWhileAuditing = new ArrayList<>();
+        doAnswer(invocation -> {
+            openWhileAuditing.add(transactionManager.openTransactions());
+            return null;
+        }).when(auditLogPort).logAuthenticationFailed(any(), any(), any());
+
+        assertThatThrownBy(() -> new TransactionRunner(transactionManager).inTransaction(effects -> {
+            guard.enforceLoginAllowed(user, "u@example.com", "10.0.0.1", effects);
+            return null;
+        })).isInstanceOf(com.fivucsas.identity.domain.exception.AccountLockedException.class);
+
+        assertThat(openWhileAuditing).containsExactly(0);
+        assertThat(transactionManager.events()).containsExactly("begin", "rollback");
+        verify(auditLogPort).logAuthenticationFailed("u@example.com", "10.0.0.1", "Account locked");
+    }
+
+    @Test
+    void enforceLoginAllowed_WhenLockExpired_ShouldClearItInItsOwnTransactionAfterTheCallersEnded() {
+        user.lockAccount(java.time.Duration.ofMinutes(-1));
+        for (int i = 0; i < 3; i++) {
+            user.incrementFailedLoginAttempts();
+        }
+        List<String> savedState = new ArrayList<>();
+        when(userRepository.save(user)).thenAnswer(invocation -> {
+            savedState.add("locked=" + user.isLocked() + ", failed=" + user.getFailedLoginAttempts()
+                    + ", events=" + transactionManager.events());
+            return user;
+        });
+
+        new TransactionRunner(transactionManager).inTransaction(effects -> {
+            guard.enforceLoginAllowed(user, "u@example.com", "10.0.0.1", effects);
+            return null;
+        });
+
+        assertThat(savedState).containsExactly("locked=false, failed=0, events=[begin, commit, begin]");
+        assertThat(transactionManager.events()).containsExactly("begin", "commit", "begin", "commit");
+    }
+
+    @Test
+    void enforceLoginAllowed_WhenAccountIsSuspended_ShouldAuditAfterTheCallersTransactionEnded() {
+        User suspended = User.builder().id(UUID.randomUUID()).email("s@example.com")
+                .firstName("A").lastName("B").status(UserStatus.SUSPENDED).failedLoginAttempts(0).build();
+        List<Integer> openWhileAuditing = new ArrayList<>();
+        doAnswer(invocation -> {
+            openWhileAuditing.add(transactionManager.openTransactions());
+            return null;
+        }).when(auditLogPort).logAuthenticationFailed(any(), any(), any());
+
+        assertThatThrownBy(() -> new TransactionRunner(transactionManager).inTransaction(effects -> {
+            guard.enforceLoginAllowed(suspended, "s@example.com", "10.0.0.1", effects);
+            return null;
+        })).isInstanceOf(com.fivucsas.identity.domain.exception.AccountNotActiveException.class);
+
+        assertThat(openWhileAuditing).containsExactly(0);
+        verify(auditLogPort).logAuthenticationFailed("s@example.com", "10.0.0.1", "Account not active: SUSPENDED");
     }
 }

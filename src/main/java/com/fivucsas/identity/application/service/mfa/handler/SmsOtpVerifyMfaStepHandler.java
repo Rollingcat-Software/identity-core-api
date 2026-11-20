@@ -31,6 +31,12 @@ public class SmsOtpVerifyMfaStepHandler implements VerifyMfaStepHandler {
         return AuthMethodType.SMS_OTP;
     }
 
+    /** A {@link VerifiableSmsService} (Twilio Verify) checks the code over HTTP. */
+    @Override
+    public boolean callsRemoteService() {
+        return smsService instanceof VerifiableSmsService;
+    }
+
     @Override
     public MfaStepResult verify(MfaSession session, User user, Map<String, Object> data) {
         String code = (String) data.get("code");

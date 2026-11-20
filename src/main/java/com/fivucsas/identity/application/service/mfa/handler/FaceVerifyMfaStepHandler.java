@@ -76,6 +76,12 @@ public class FaceVerifyMfaStepHandler implements VerifyMfaStepHandler {
         return AuthMethodType.FACE;
     }
 
+    /** Matches against the biometric-processor over HTTP. */
+    @Override
+    public boolean callsRemoteService() {
+        return true;
+    }
+
     @Override
     public MfaStepResult verify(MfaSession session, User user, Map<String, Object> data) {
         // Cache user-id once to keep the entity.User boundary surface

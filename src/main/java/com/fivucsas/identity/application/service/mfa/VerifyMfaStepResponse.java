@@ -125,4 +125,27 @@ public record VerifyMfaStepResponse(Status status, Map<String, Object> body) {
         body.put("nextAction", "SWITCH_METHOD");
         return new VerifyMfaStepResponse(Status.CONFLICT, body);
     }
+
+    /**
+     * A factor verified by a remote service (biometric-processor, SMS provider) is
+     * checked with no database transaction held (identity-core-api #285), so the
+     * MFA session row is not locked while it runs. If another request for the same
+     * session moved it on in the meantime, the verified result is not applied: it
+     * belonged to a step that no longer is the current one, and applying it would
+     * credit one factor twice. HTTP 409; the client re-reads the session state from
+     * the body and continues from the current step.
+     */
+    public static VerifyMfaStepResponse stepAlreadyProcessed(
+            int currentStep,
+            int totalSteps,
+            List<String> completedMethods) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("status", "ERROR");
+        body.put("error", "STEP_ALREADY_PROCESSED");
+        body.put("message", "This MFA step was already processed by another request.");
+        body.put("currentStep", currentStep);
+        body.put("totalSteps", totalSteps);
+        body.put("completedMethods", completedMethods != null ? completedMethods : List.of());
+        return new VerifyMfaStepResponse(Status.CONFLICT, body);
+    }
 }

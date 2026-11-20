@@ -30,4 +30,18 @@ public interface VerifyMfaStepHandler {
     AuthMethodType supports();
 
     MfaStepResult verify(MfaSession session, User user, Map<String, Object> data);
+
+    /**
+     * Whether {@link #verify} calls another service over the network (the
+     * biometric-processor, an SMS verification provider). The orchestrator then
+     * runs it with no database transaction and no pooled connection held
+     * (identity-core-api #285); a handler that only reads or writes this
+     * service's own stores is verified inside the step transaction, under the
+     * MFA session row lock. A handler that answers {@code true} must not rely on a
+     * caller transaction: each of its own database calls runs in its own short
+     * transaction.
+     */
+    default boolean callsRemoteService() {
+        return false;
+    }
 }

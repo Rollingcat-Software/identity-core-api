@@ -1,6 +1,7 @@
 package com.fivucsas.identity.application.service;
 
 import com.fivucsas.identity.application.port.output.AuditLogPort;
+import com.fivucsas.identity.application.service.transaction.DeferredEffects;
 import com.fivucsas.identity.application.service.transaction.TransactionRunner;
 import com.fivucsas.identity.domain.exception.AccountLockedException;
 import com.fivucsas.identity.domain.exception.AccountNotActiveException;
@@ -53,21 +54,28 @@ public class LoginAccountStateGuard {
 
     /**
      * Rejects the login if the account is currently locked (an EXPIRED lock is
-     * auto-cleared) or not ACTIVE. Read-only on the passed entity; the expiry
-     * auto-clear is delegated to a committed helper. Call after the user is
-     * resolved and before any factor is accepted.
+     * auto-cleared) or not ACTIVE. Read-only on the passed entity. Call after the
+     * user is resolved and before any factor is accepted, inside the caller's
+     * transaction.
+     *
+     * <p>Its writes go to {@code effects} and run after the caller's transaction has
+     * ended (identity-core-api #285): the failure audit row ({@code afterCompletion},
+     * so it survives the rollback the exception causes) and the clearing of an
+     * expired lock (its own transaction). Written inline, each needed a second
+     * pooled connection while the caller still held one.</p>
      *
      * @throws AccountLockedException    (HTTP 423) while a lockout is in effect
      * @throws AccountNotActiveException (HTTP 403) when status != ACTIVE
      */
-    public void enforceLoginAllowed(User user, String email, String ipAddress) {
+    public void enforceLoginAllowed(User user, String email, String ipAddress, DeferredEffects effects) {
         if (user.isLocked()) {
             Instant lockedUntil = user.getLockedUntil();
             if (lockedUntil != null && Instant.now().isAfter(lockedUntil)) {
-                clearLock(user.getId()); // lock window elapsed → unlock and proceed
+                UUID userId = user.getId();
+                effects.afterCompletion(() -> clearLock(userId)); // lock window elapsed: unlock and proceed
             } else {
                 log.warn("AUDIT: Login failed — email={}, reason: account_locked, ip={}", email, ipAddress);
-                auditLogPort.logAuthenticationFailed(email, ipAddress, "Account locked");
+                effects.afterCompletion(() -> auditLogPort.logAuthenticationFailed(email, ipAddress, "Account locked"));
                 long remaining = lockedUntil != null
                         ? Math.max(0L, Duration.between(Instant.now(), lockedUntil).getSeconds())
                         : 0L;
@@ -77,7 +85,8 @@ public class LoginAccountStateGuard {
         if (!user.isActive()) {
             String state = user.isSuspended() ? "SUSPENDED" : "INACTIVE";
             log.warn("AUDIT: Login refused — email={}, reason: account_not_active ({}), ip={}", email, state, ipAddress);
-            auditLogPort.logAuthenticationFailed(email, ipAddress, "Account not active: " + state);
+            effects.afterCompletion(() -> auditLogPort.logAuthenticationFailed(email, ipAddress,
+                    "Account not active: " + state));
             throw new AccountNotActiveException();
         }
     }
@@ -127,14 +136,20 @@ public class LoginAccountStateGuard {
         }
     }
 
-    /** Clears an expired lock (own committed tx). */
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    /**
+     * Clears an expired lock in its own committed transaction. Runs through the
+     * {@link TransactionRunner}, not a {@code @Transactional} proxy, because
+     * {@link #enforceLoginAllowed} calls it on this instance.
+     */
     public void clearLock(UUID userId) {
-        User user = userRepository.findById(userId).orElse(null);
-        if (user != null) {
-            user.resetFailedLoginAttempts();
-            userRepository.save(user);
-            log.info("Account auto-unlocked after lockout period for user: {}", userId);
-        }
+        transactionRunner.inNewTransaction(effects -> {
+            User user = userRepository.findById(userId).orElse(null);
+            if (user != null) {
+                user.resetFailedLoginAttempts();
+                userRepository.save(user);
+                log.info("Account auto-unlocked after lockout period for user: {}", userId);
+            }
+            return null;
+        });
     }
 }

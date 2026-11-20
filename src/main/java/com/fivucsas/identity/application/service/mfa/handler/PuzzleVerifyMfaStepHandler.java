@@ -12,6 +12,7 @@ import com.fivucsas.identity.application.service.attestation.AttestedPuzzleBindi
 import com.fivucsas.identity.application.service.mfa.LivenessEmbeddingDigest;
 import com.fivucsas.identity.application.service.mfa.MfaStepResult;
 import com.fivucsas.identity.application.service.mfa.VerifyMfaStepHandler;
+import com.fivucsas.identity.application.service.transaction.TransactionRunner;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
 import com.fivucsas.identity.entity.AuthFlow;
 import com.fivucsas.identity.entity.AuthFlowStep;
@@ -152,14 +153,18 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
     private final AttestedBindingPolicy attestedBindingPolicy;
     private final AttestationChallengePort attestationChallenges;
     private final AttestedPuzzleBindingVerifier attestedVerifier;
+    // Reads the step config in its own short transaction: this handler calls the
+    // biometric-processor, so the orchestrator runs it with no transaction (#285).
+    private final TransactionRunner transactionRunner;
 
     /** Legacy wiring (tests): attested binding disabled. */
     public PuzzleVerifyMfaStepHandler(BiometricServicePort biometricService,
                                       AuthFlowRepositoryPort authFlowRepository,
                                       ClientSideEmbeddingPolicy clientSideEmbeddingPolicy,
-                                      PuzzleSessionGuardPort puzzleSessionGuard) {
+                                      PuzzleSessionGuardPort puzzleSessionGuard,
+                                      TransactionRunner transactionRunner) {
         this(biometricService, authFlowRepository, clientSideEmbeddingPolicy, puzzleSessionGuard,
-                new AttestedBindingPolicy(false, ""), null, null);
+                new AttestedBindingPolicy(false, ""), null, null, transactionRunner);
     }
 
     @Autowired
@@ -169,7 +174,8 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
                                       PuzzleSessionGuardPort puzzleSessionGuard,
                                       AttestedBindingPolicy attestedBindingPolicy,
                                       AttestationChallengePort attestationChallenges,
-                                      AttestedPuzzleBindingVerifier attestedVerifier) {
+                                      AttestedPuzzleBindingVerifier attestedVerifier,
+                                      TransactionRunner transactionRunner) {
         this.biometricService = biometricService;
         this.authFlowRepository = authFlowRepository;
         this.clientSideEmbeddingPolicy = clientSideEmbeddingPolicy;
@@ -177,6 +183,7 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
         this.attestedBindingPolicy = attestedBindingPolicy;
         this.attestationChallenges = attestationChallenges;
         this.attestedVerifier = attestedVerifier;
+        this.transactionRunner = transactionRunner;
     }
 
     /** Pre-verdict attested-binding state (attested key + exact embedding to match). */
@@ -189,6 +196,12 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
     @Override
     public AuthMethodType supports() {
         return AuthMethodType.PUZZLE;
+    }
+
+    /** Fetches the liveness verdict (and the identity match) from the biometric-processor. */
+    @Override
+    public boolean callsRemoteService() {
+        return true;
     }
 
     @Override
@@ -471,6 +484,10 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
      * gate runs). Mirrors {@code AuthController.resolvePuzzleStepPolicy}.
      */
     private boolean readAlsoMatchFaceIdentity(MfaSession session) {
+        return transactionRunner.inTransaction(effects -> readAlsoMatchFaceIdentityInTransaction(session));
+    }
+
+    private boolean readAlsoMatchFaceIdentityInTransaction(MfaSession session) {
         AuthFlow flow = authFlowRepository.findById(session.getFlowId()).orElse(null);
         if (flow == null || flow.getSteps() == null) {
             return false;

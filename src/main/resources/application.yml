@@ -20,7 +20,8 @@ spring:
 
   jpa:
     # Spring Boot's own open-in-view interceptor is OFF. LoginOpenInViewConfig
-    # registers the same interceptor for every path EXCEPT POST /auth/login, so all
+    # registers the same interceptor for every path EXCEPT the login entry points
+    # (/auth/login, /auth/login/begin, /auth/login/preflight, /auth/mfa/step), so all
     # other endpoints keep the request-bound EntityManager they were built on, while
     # a login holds a pooled connection only inside its own short transactions
     # (identity-core-api #285: open-in-view kept the first connection for the whole

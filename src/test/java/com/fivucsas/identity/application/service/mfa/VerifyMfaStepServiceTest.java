@@ -41,6 +41,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -94,6 +95,13 @@ class VerifyMfaStepServiceTest {
     @Mock private com.fivucsas.identity.application.service.LoginAccountStateGuard loginAccountStateGuard;
     @Mock private com.fivucsas.identity.application.port.input.ManageDeviceUseCase manageDeviceUseCase;
 
+    // Real runner over a resource-less manager: the step's transaction boundaries are
+    // real, so a test can see whether a transaction is open when a call runs (#285).
+    private final com.fivucsas.identity.application.service.transaction.TrackingTransactionManager transactionManager =
+            new com.fivucsas.identity.application.service.transaction.TrackingTransactionManager();
+    private final com.fivucsas.identity.application.service.transaction.TransactionRunner transactionRunner =
+            new com.fivucsas.identity.application.service.transaction.TransactionRunner(transactionManager);
+
     private VerifyMfaStepService service;
 
     private static final String SESSION_TOKEN = "test-session-token";
@@ -122,7 +130,7 @@ class VerifyMfaStepServiceTest {
                 mfaSessionRepository, userRepository, authFlowRepository,
                 enrollmentHealthService, tokenGenerator, refreshTokenService, auditLogPort,
                 new AvailableMethodsResolver(), tenantAuthMethodPolicy, loginAccountStateGuard,
-                manageDeviceUseCase);
+                manageDeviceUseCase, transactionRunner);
     }
 
     // ============== Handler dispatch — 4 representative methods ==============
@@ -837,7 +845,7 @@ class VerifyMfaStepServiceTest {
                     mfaSessionRepository, userRepository, authFlowRepository,
                     enrollmentHealthService, tokenGenerator, refreshTokenService, auditLogPort,
                     new AvailableMethodsResolver(), tenantAuthMethodPolicy, loginAccountStateGuard,
-                    manageDeviceUseCase);
+                    manageDeviceUseCase, transactionRunner);
         }
 
         private void stubTokens() {
@@ -1000,7 +1008,7 @@ class VerifyMfaStepServiceTest {
                     new com.fivucsas.identity.application.service.mfa.handler.PuzzleVerifyMfaStepHandler(
                             bio, authFlowRepository,
                             new com.fivucsas.identity.application.service.ClientSideEmbeddingPolicy(true, ""),
-                            guard);
+                            guard, transactionRunner);
             com.fivucsas.identity.application.service.mfa.handler.FaceVerifyMfaStepHandler realFace =
                     new com.fivucsas.identity.application.service.mfa.handler.FaceVerifyMfaStepHandler(
                             bio,
@@ -1012,7 +1020,7 @@ class VerifyMfaStepServiceTest {
                     mfaSessionRepository, userRepository, authFlowRepository,
                     enrollmentHealthService, tokenGenerator, refreshTokenService, auditLogPort,
                     new AvailableMethodsResolver(), tenantAuthMethodPolicy, loginAccountStateGuard,
-                    manageDeviceUseCase);
+                    manageDeviceUseCase, transactionRunner);
             when(bio.getPuzzleVerdictWithBinding(anyString(), eq(userId), any(), any()))
                     .thenReturn(Map.of("verified", true));
             when(bio.verifyEmbedding(any(), eq(userId), eq(photoEmbedding)))
@@ -1058,6 +1066,163 @@ class VerifyMfaStepServiceTest {
             assertThat(second.body()).containsEntry("status", "FAILED");
             assertThat(session.getCompletedMethods()).containsExactly("PASSWORD");
             verify(loginAccountStateGuard, times(1)).recordFailedAttempt(eq(userId), any(), eq(CLIENT_IP));
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Connection use (#285): the step never holds a transaction while it
+    // waits for a second connection (REQUIRES_NEW audit, strike counter,
+    // device upsert) or for the biometric-processor over HTTP.
+    // ─────────────────────────────────────────────────────────────────
+
+    @org.junit.jupiter.api.Nested
+    class ConnectionBudget {
+
+        private final UUID userId = UUID.randomUUID();
+        private final UUID flowId = UUID.randomUUID();
+        private final List<String> calls = new ArrayList<>();
+        private User user;
+
+        @BeforeEach
+        void stubUser() {
+            user = userMock(userId);
+            when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+        }
+
+        private void record(String call) {
+            calls.add(call + ":" + transactionManager.openTransactions());
+        }
+
+        private void stubTokensAndSideEffects() {
+            when(mfaSessionRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+            lenient().when(tokenGenerator.generateAccessToken(anyString(), any())).thenReturn("access-jwt");
+            RefreshToken refresh = org.mockito.Mockito.mock(RefreshToken.class);
+            lenient().when(refresh.getToken()).thenReturn("refresh-tok");
+            lenient().when(refreshTokenService.createRefreshToken(any(), any(), any())).thenReturn(refresh);
+            lenient().doAnswer(inv -> recordNull("recordSuccess"))
+                    .when(loginAccountStateGuard).recordSuccess(any());
+            lenient().doAnswer(inv -> recordNull("logMfaComplete"))
+                    .when(auditLogPort).logMfaComplete(any(), any(), any(), any());
+            lenient().doAnswer(inv -> recordNull("recordLoginDevice"))
+                    .when(manageDeviceUseCase).recordLoginDevice(any(), any());
+            lenient().doAnswer(inv -> recordNull("logMfaStepCompleted"))
+                    .when(auditLogPort).logMfaStepCompleted(any(), any(), anyInt(), anyInt(), any(), any());
+            lenient().when(enrollmentHealthService.validateEnrollments(userId)).thenAnswer(inv -> {
+                record("validateEnrollments");
+                return Map.of();
+            });
+        }
+
+        private Object recordNull(String call) {
+            record(call);
+            return null;
+        }
+
+        @Test
+        void execute_WhenARemoteFactorCompletesTheFlow_ShouldVerifyAndWriteSideEffectsWithNoTransactionOpen() {
+            MfaSession session = mfaSessionAt(SESSION_TOKEN, userId, flowId, 2, 2, "[\"PASSWORD\"]");
+            when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN)).thenReturn(Optional.of(session));
+            when(authFlowRepository.findById(flowId)).thenReturn(Optional.of(
+                    flowOf(flowId, stepOf(1, AuthMethodType.PASSWORD), stepOf(2, AuthMethodType.FACE))));
+            when(faceHandler.callsRemoteService()).thenReturn(true);
+            when(faceHandler.verify(any(), eq(user), any())).thenAnswer(inv -> {
+                record("verify");
+                return MfaStepResult.ok();
+            });
+            stubTokensAndSideEffects();
+
+            VerifyMfaStepResponse result = service.execute(req("FACE", Map.of("image", "base64data")));
+
+            assertThat(result.body()).containsEntry("status", "AUTHENTICATED");
+            assertThat(calls).containsExactly("verify:0", "recordSuccess:0", "logMfaComplete:0",
+                    "recordLoginDevice:0");
+            // Gate transaction, then the transaction that applies the verified result.
+            assertThat(transactionManager.events()).containsExactly("begin", "commit", "begin", "commit");
+            assertThat(session.isCompleted()).isTrue();
+        }
+
+        @Test
+        void execute_WhenALocalFactorAdvancesTheFlow_ShouldProbeEnrollmentsAndAuditWithNoTransactionOpen() {
+            MfaSession session = mfaSessionAt(SESSION_TOKEN, userId, flowId, 1, 3, "[]");
+            when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN)).thenReturn(Optional.of(session));
+            when(authFlowRepository.findById(flowId)).thenReturn(Optional.of(flowOf(flowId,
+                    stepOf(1, AuthMethodType.TOTP), stepOf(2, AuthMethodType.FACE), stepOf(3, AuthMethodType.PASSWORD))));
+            when(totpHandler.verify(any(), eq(user), any())).thenAnswer(inv -> {
+                record("verify");
+                return MfaStepResult.ok();
+            });
+            stubTokensAndSideEffects();
+
+            VerifyMfaStepResponse result = service.execute(req("TOTP", Map.of("code", "123456")));
+
+            assertThat(result.body()).containsEntry("status", "STEP_COMPLETED").containsEntry("currentStep", 2);
+            // A local factor verifies inside the step transaction (it holds the session
+            // row lock, one connection); everything that needs a second connection or
+            // the network runs after it.
+            assertThat(calls).containsExactly("verify:1", "recordSuccess:0", "validateEnrollments:0",
+                    "logMfaStepCompleted:0");
+        }
+
+        @Test
+        void execute_WhenAFactorFails_ShouldRecordTheStrikeAndAuditAfterTheTransactionEnded() {
+            MfaSession session = mfaSessionAt(SESSION_TOKEN, userId, flowId, 2, 2, "[\"PASSWORD\"]");
+            when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN)).thenReturn(Optional.of(session));
+            when(authFlowRepository.findById(flowId)).thenReturn(Optional.of(
+                    flowOf(flowId, stepOf(1, AuthMethodType.PASSWORD), stepOf(2, AuthMethodType.FACE))));
+            when(faceHandler.callsRemoteService()).thenReturn(true);
+            when(faceHandler.verify(any(), eq(user), any())).thenReturn(MfaStepResult.fail());
+            doAnswer(inv -> recordNull("logMfaStepFailed"))
+                    .when(auditLogPort).logMfaStepFailed(any(), any(), any(), any(), any());
+            when(loginAccountStateGuard.recordFailedAttempt(eq(userId), any(), eq(CLIENT_IP))).thenAnswer(inv -> {
+                record("recordFailedAttempt");
+                return false;
+            });
+
+            VerifyMfaStepResponse result = service.execute(req("FACE", Map.of("image", "base64data")));
+
+            assertThat(result.body()).containsEntry("status", "FAILED");
+            assertThat(calls).containsExactly("logMfaStepFailed:0", "recordFailedAttempt:0");
+        }
+
+        @Test
+        void execute_WhenTheAccountGateRuns_ShouldHandItTheStepTransactionsDeferredEffects() {
+            MfaSession session = mfaSessionAt(SESSION_TOKEN, userId, flowId, 2, 2, "[\"PASSWORD\"]");
+            when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN)).thenReturn(Optional.of(session));
+            doAnswer(inv -> {
+                record("enforceLoginAllowed");
+                throw new com.fivucsas.identity.domain.exception.AccountLockedException(60L);
+            }).when(loginAccountStateGuard).enforceLoginAllowed(eq(user), any(), eq(CLIENT_IP),
+                    any(com.fivucsas.identity.application.service.transaction.DeferredEffects.class));
+
+            assertThatThrownBy(() -> service.execute(req("FACE", Map.of("image", "base64data"))))
+                    .isInstanceOf(com.fivucsas.identity.domain.exception.AccountLockedException.class);
+
+            assertThat(calls).containsExactly("enforceLoginAllowed:1");
+            assertThat(transactionManager.events()).containsExactly("begin", "rollback");
+        }
+
+        @Test
+        void execute_WhenAnotherRequestAdvancedTheSessionDuringRemoteVerification_ShouldNotApplyTheResult() {
+            // FACE is the method of both step 2 and step 3, so every guard passes again on
+            // the advanced session; only the progress check stops a double credit.
+            MfaSession atGate = mfaSessionAt(SESSION_TOKEN, userId, flowId, 2, 3, "[\"PASSWORD\"]");
+            MfaSession advancedMeanwhile =
+                    mfaSessionAt(SESSION_TOKEN, userId, flowId, 3, 3, "[\"PASSWORD\",\"FACE\"]");
+            when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN))
+                    .thenReturn(Optional.of(atGate), Optional.of(advancedMeanwhile));
+            when(authFlowRepository.findById(flowId)).thenReturn(Optional.of(flowOf(flowId,
+                    stepOf(1, AuthMethodType.PASSWORD), stepOf(2, AuthMethodType.FACE), stepOf(3, AuthMethodType.FACE))));
+            when(faceHandler.callsRemoteService()).thenReturn(true);
+            when(faceHandler.verify(any(), eq(user), any())).thenReturn(MfaStepResult.ok());
+
+            VerifyMfaStepResponse result = service.execute(req("FACE", Map.of("image", "base64data")));
+
+            assertThat(result.status()).isEqualTo(VerifyMfaStepResponse.Status.CONFLICT);
+            assertThat(result.body()).containsEntry("error", "STEP_ALREADY_PROCESSED");
+            assertThat(advancedMeanwhile.getCurrentStep()).isEqualTo(3);
+            verify(mfaSessionRepository, never()).save(any());
+            verify(loginAccountStateGuard, never()).recordSuccess(any());
+            verify(faceHandler, times(1)).verify(any(), any(), any());
         }
     }
 }
