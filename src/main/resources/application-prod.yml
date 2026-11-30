@@ -230,6 +230,14 @@ app:
       issuer: ${APP_SECURITY_JWT_ISSUER:https://api.fivucsas.com}
       audience: ${APP_SECURITY_JWT_AUDIENCE:fivucsas-api}
       revoked-kids: ${APP_SECURITY_JWT_REVOKED_KIDS:hs-2026-04}
+    # K4 — only Traefik (and sibling containers on the shared Docker networks)
+    # may supply X-Forwarded-For. The `proxy`/`backend` networks are declared
+    # `external: true`, so Docker allocates their subnet from its default
+    # address pool (172.17.0.0/16 for docker0, then 172.18.0.0/16 upward);
+    # 172.16.0.0/12 covers that pool. Loopback stays trusted for local
+    # health checks. Narrow it via APP_SECURITY_TRUSTED_PROXIES in .env.prod
+    # if the infra stack ever pins an explicit subnet.
+    trusted-proxies: ${APP_SECURITY_TRUSTED_PROXIES:172.16.0.0/12,127.0.0.1/32,::1/128}
 
 # JWT Configuration (Production)
 # CRITICAL: JWT secret MUST come from environment variable (see JwtSecretProvider)

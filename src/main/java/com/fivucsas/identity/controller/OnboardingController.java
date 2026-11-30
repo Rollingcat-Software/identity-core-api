@@ -14,6 +14,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -49,6 +50,7 @@ public class OnboardingController {
 
     private final RegisterTenantUseCase registerTenantUseCase;
     private final VerifyEmailUseCase verifyEmailUseCase;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
 
     @PostMapping("/register")
     @Operation(summary = "Register a new organisation (public self-service)")
@@ -104,11 +106,7 @@ public class OnboardingController {
     }
 
     private String clientIp(HttpServletRequest request) {
-        String xff = request.getHeader("X-Forwarded-For");
-        if (xff != null && !xff.isBlank()) {
-            return xff.split(",")[0].trim();
-        }
-        return request.getRemoteAddr();
+        return trustedProxyIpResolver.resolve(request);
     }
 
     // ========== Request DTOs ==========
