@@ -81,6 +81,13 @@ services:
       APP_BIOMETRIC_DELETION_OUTBOX_ENABLED: ${APP_BIOMETRIC_DELETION_OUTBOX_ENABLED:-true}
       APP_DEVBENCH_ENABLED: ${APP_DEVBENCH_ENABLED:-true}
       APP_DEVBENCH_DAILY_CAP: ${APP_DEVBENCH_DAILY_CAP:-5000}
+      # Catch-all tenant for uninvited self-registration whose email domain matches
+      # no tenant (K5 / #297). Production has NO "default" tenant — the existing
+      # `fivucsas` tenant is the catch-all (verified to exist, ACTIVE). MUST be
+      # listed here: the explicit environment: block (not env_file:) is what reaches
+      # the container. The app logs a WARN at startup when this slug does not exist,
+      # and refuses such registrations (422) rather than joining an arbitrary tenant.
+      APP_DEFAULT_TENANT_SLUG: ${APP_DEFAULT_TENANT_SLUG:-fivucsas}
       # Config-driven login engine kill-switch (task #16, ships DARK 2026-05-30).
       # Default OFF = byte-identical legacy password-first login. Reversible via
       # .env.prod + `up -d` recreate (no image rebuild). Roll out dark → staging
