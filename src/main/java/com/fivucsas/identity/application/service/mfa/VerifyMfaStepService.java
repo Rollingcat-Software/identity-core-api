@@ -449,8 +449,9 @@ public class VerifyMfaStepService {
         mfaSessionRepository.save(session);
 
         // SECURITY (defect K3): the WHOLE MFA flow is now complete — the only
-        // point that clears every factor's strike counter.
-        loginAccountStateGuard.recordFlowCompleted(user.getId());
+        // point that clears every factor's strike counter. The id comes from the
+        // session so this new call does not add another entity.User dependency.
+        loginAccountStateGuard.recordFlowCompleted(session.getUserId());
 
         // RFC 8176 amr: resolved through the shared AmrMapping so this N-step
         // completion and the single-step mint (AuthenticateUserService) emit an

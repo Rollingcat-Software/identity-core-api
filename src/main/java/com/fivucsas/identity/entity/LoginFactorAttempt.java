@@ -3,12 +3,16 @@ package com.fivucsas.identity.entity;
 import jakarta.persistence.Column;
 import jakarta.persistence.EmbeddedId;
 import jakarta.persistence.Entity;
+import jakarta.persistence.PostLoad;
+import jakarta.persistence.PostPersist;
 import jakarta.persistence.Table;
+import jakarta.persistence.Transient;
 import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
+import org.springframework.data.domain.Persistable;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -30,10 +34,38 @@ import java.time.Instant;
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor(access = AccessLevel.PRIVATE)
 @Builder
-public class LoginFactorAttempt {
+public class LoginFactorAttempt implements Persistable<LoginFactorAttemptId> {
 
     @EmbeddedId
     private LoginFactorAttemptId id;
+
+    /**
+     * Spring Data {@code isNew()} override — same lesson as {@code RefreshToken}
+     * (P0-PROD bug 2026-05-04). The composite key is assigned before save, so the
+     * default id-is-null check would report an already-persistent row and route
+     * {@code save} through {@code merge}. The explicit flag makes a builder-created
+     * row go through {@code persist} (INSERT); {@code @PostLoad}/{@code @PostPersist}
+     * flip it so later in-place updates merge as normal.
+     */
+    @Transient
+    @Builder.Default
+    private boolean newEntity = true;
+
+    @Override
+    public LoginFactorAttemptId getId() {
+        return id;
+    }
+
+    @Override
+    public boolean isNew() {
+        return newEntity;
+    }
+
+    @PostLoad
+    @PostPersist
+    void markPersistent() {
+        this.newEntity = false;
+    }
 
     @Column(name = "failed_attempts", nullable = false)
     @Builder.Default

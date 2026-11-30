@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### 2026-11-30 - Per-factor login lockout (defect K3, security)
+
+- The 5-attempt lockout counter was account-wide and ANY successful factor reset it. A caller who
+  knows the password could loop "fail FACE 4x -> submit the password (counter reset) -> fail FACE
+  again" and never trip a lock, so FACE attempts were unbounded.
+- Strikes and locks are now kept per `(user_id, auth_method)` in the new `login_factor_attempts`
+  table (`V90`). `LoginAccountStateGuard.recordFailedAttempt/recordSuccess` take the
+  `AuthMethodType`; a factor success clears only that factor's counter, and every counter is
+  cleared only when the whole MFA flow completes (`recordFlowCompleted`, called by the single-step
+  login mint, `VerifyMfaStepService.completeMfa` and a successful password reset).
+- FACE therefore locks on its own 5th failure; a password success no longer buys more FACE
+  attempts, and a locked FACE does not block TOTP/OTP/PASSWORD. The legacy account-level
+  `users.locked_until` check is retained for existing/administrative locks; it is no longer derived
+  from factor failures.
+- Tests: `LoginAccountStateGuardTest` (4 FACE failures + password success -> FACE counter stays 4;
+  5th FACE failure locks FACE only; flow completion clears all). Existing
+  `AuthenticateUserServiceTest`, `VerifyMfaStepServiceTest` and `ResetPasswordServiceTest` updated
+  for the new guard signatures. ArchUnit `UserDomainBoundaryTest` baseline refrozen after the
+  legitimate line drift (no new class gained a `entity.User` dependency; the old
+  `LoginAccountStateGuard` violations were removed).
+
 ### 2026-11-13 - Cross-tenant isolation of user-scoped enrollment endpoints (security)
 
 - A TENANT_ADMIN of tenant A could read `GET /api/v1/users/{id}/enrollments` of a tenant-B user
