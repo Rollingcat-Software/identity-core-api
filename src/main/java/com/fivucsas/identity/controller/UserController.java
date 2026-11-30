@@ -133,7 +133,16 @@ public class UserController {
 
     @PostMapping("/api/v1/users")
     @Operation(summary = "Create new user")
-    @PreAuthorize("@rbac.hasPermission('user:create')")
+    // SECURITY (#295 review): creating a user is a tenant-scoped write. A caller
+    // holding user:create (a TENANT_ADMIN has it implicitly) must not mint a user in
+    // ANOTHER tenant from the body's tenantId. Same rule as the other body-tenantId
+    // write endpoints (RoleController.createRole): a foreign tenant is refused with
+    // 403. A missing tenantId creates a tenant-less platform user, so only ROOT may
+    // omit it; ROOT keeps its cross-tenant ability. The service repeats the guard as
+    // defense in depth (ManageUserService.createUser).
+    @PreAuthorize("@rbac.hasPermission('user:create') and "
+            + "(#request.tenantId == null or #request.tenantId.isBlank() ? @rbac.isRoot() "
+            + ": @rbac.canAccessTenant(#request.tenantId))")
     public ResponseEntity<UserResponse> createUser(@Valid @RequestBody CreateUserRequest request) {
         log.info("POST /api/v1/users - Create user: {}", request.getEmail());
 

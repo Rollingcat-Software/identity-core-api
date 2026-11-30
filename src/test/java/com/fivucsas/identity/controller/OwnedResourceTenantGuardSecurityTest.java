@@ -208,6 +208,9 @@ class OwnedResourceTenantGuardSecurityTest {
         when(invitationRepository.findById(INVITATION_OF_A)).thenReturn(Optional.of(invitation(INVITATION_OF_A, TENANT_A)));
         when(invitationRepository.findById(INVITATION_OF_B)).thenReturn(Optional.of(invitation(INVITATION_OF_B, TENANT_B)));
 
+        when(webAuthnService.generateRegistrationChallenge(any(), any())).thenReturn("challenge");
+        when(webAuthnService.getRpId()).thenReturn("localhost");
+
         mvc = MockMvcBuilders.standaloneSetup(deviceController, userController)
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .build();
@@ -245,10 +248,18 @@ class OwnedResourceTenantGuardSecurityTest {
     }
 
     private void signedInAs(UUID id, String email, UserType type, UUID tenantId) {
+        signedInAs(id, email, type, tenantId, new String[0]);
+    }
+
+    private void signedInAs(UUID id, String email, UserType type, UUID tenantId, String... authorities) {
         User caller = user(id, email, type, tenantId);
         when(userRepository.findByEmail(email)).thenReturn(Optional.of(caller));
+        List<org.springframework.security.core.authority.SimpleGrantedAuthority> granted =
+                java.util.Arrays.stream(authorities)
+                        .map(org.springframework.security.core.authority.SimpleGrantedAuthority::new)
+                        .toList();
         SecurityContextHolder.getContext().setAuthentication(
-                new UsernamePasswordAuthenticationToken(email, "n/a", List.of()));
+                new UsernamePasswordAuthenticationToken(email, "n/a", granted));
     }
 
     private void signedInAsMemberOfA() {
@@ -261,6 +272,10 @@ class OwnedResourceTenantGuardSecurityTest {
 
     private void signedInAsRoot() {
         signedInAs(UUID.randomUUID(), "root@example.test", UserType.ROOT, null);
+    }
+
+    private void signedInAsTenantAdminOfAWith(String... authorities) {
+        signedInAs(UUID.randomUUID(), "admin-a@example.test", UserType.TENANT_ADMIN, TENANT_A, authorities);
     }
 
     @Nested
@@ -549,6 +564,53 @@ class OwnedResourceTenantGuardSecurityTest {
             mvc.perform(post("/api/v1/guests/{id}/resend", INVITATION_OF_B))
                     .andExpect(status().isNoContent());
             verify(guestLifecycleService).resendInvitation(INVITATION_OF_B);
+        }
+    }
+    @Nested
+    @DisplayName("POST /api/v1/webauthn/register/options/{userId}")
+    class WebAuthnRegistrationOptions {
+
+        @Test
+        void whenAdminOfAnotherTenant_ShouldReturn403AndIssueNoChallenge() throws Exception {
+            signedInAsTenantAdminOfAWith("webauthn:register");
+
+            mvc.perform(post("/api/v1/webauthn/register/options/{id}", USER_IN_B))
+                    .andExpect(status().isForbidden());
+
+            verify(webAuthnService, never()).generateRegistrationChallenge(any(), any());
+        }
+
+        @Test
+        void whenAdminOfSameTenant_ShouldReturn200() throws Exception {
+            signedInAsTenantAdminOfAWith("webauthn:register");
+
+            mvc.perform(post("/api/v1/webauthn/register/options/{id}", USER_IN_A))
+                    .andExpect(status().isOk());
+        }
+    }
+
+    @Nested
+    @DisplayName("GET /api/v1/webauthn/credentials/{userId}")
+    class ListWebAuthnCredentials {
+
+        @Test
+        void whenAdminOfAnotherTenant_ShouldReturn403AndNotReadTheCredentials() throws Exception {
+            signedInAsTenantAdminOfAWith("webauthn:read");
+
+            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                            .get("/api/v1/webauthn/credentials/{id}", USER_IN_B))
+                    .andExpect(status().isForbidden());
+
+            verify(credentialRepository, never()).findAllByUserId(USER_IN_B);
+        }
+
+        @Test
+        void whenAdminOfSameTenant_ShouldReturn200() throws Exception {
+            signedInAsTenantAdminOfAWith("webauthn:read");
+
+            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                            .get("/api/v1/webauthn/credentials/{id}", USER_IN_A))
+                    .andExpect(status().isOk());
         }
     }
 }

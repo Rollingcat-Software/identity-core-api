@@ -482,6 +482,78 @@ class CrossTenantEnrollmentHttpIT {
         }
     }
 
+    @Nested
+    @DisplayName("POST /api/v1/users: creation is scoped to the caller's tenant")
+    class CreateUserTenantScope {
+
+        @Test
+        void createUser_WhenAdminOfAnotherTenant_ShouldReturn403AndWriteNothing() throws Exception {
+            String email = uniqueEmail();
+
+            mvc.perform(asAdminA(post("/api/v1/users")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(createUserBody(email, tenantB))))
+                    .andExpect(status().isForbidden());
+
+            assertThat(userCountByEmail(email)).isZero();
+        }
+
+        @Test
+        void createUser_WhenAdminOfAnotherTenantForgesHeader_ShouldReturn403AndWriteNothing() throws Exception {
+            String email = uniqueEmail();
+
+            mvc.perform(asAdminAForging(post("/api/v1/users")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(createUserBody(email, tenantB)), tenantB))
+                    .andExpect(status().isForbidden());
+
+            assertThat(userCountByEmail(email)).isZero();
+        }
+
+        @Test
+        void createUser_WhenAdminOfSameTenant_ShouldReturn201AndCreateInOwnTenant() throws Exception {
+            String email = uniqueEmail();
+
+            mvc.perform(asAdminA(post("/api/v1/users")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(createUserBody(email, tenantA))))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.tenantId").value(tenantA.toString()));
+
+            assertThat(tenantOfUser(email)).isEqualTo(tenantA);
+        }
+
+        @Test
+        void createUser_WhenRootNamesAnotherTenant_ShouldReturn201AndCreateThere() throws Exception {
+            String email = uniqueEmail();
+
+            mvc.perform(post("/api/v1/users")
+                            .header("Authorization", "Bearer " + rootToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(createUserBody(email, tenantB)))
+                    .andExpect(status().isCreated());
+
+            assertThat(tenantOfUser(email)).isEqualTo(tenantB);
+        }
+    }
+
+    private String uniqueEmail() {
+        return "xth-created-" + UUID.randomUUID() + "@example.test";
+    }
+
+    private String createUserBody(String email, UUID tenantId) {
+        return "{\"firstName\":\"Xth\",\"lastName\":\"Created\",\"email\":\"" + email + "\","
+                + "\"password\":\"Password123!\",\"tenantId\":\"" + tenantId + "\"}";
+    }
+
+    private int userCountByEmail(String email) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM users WHERE email = ?", Integer.class, email);
+    }
+
+    private UUID tenantOfUser(String email) {
+        return jdbc.queryForObject("SELECT tenant_id FROM users WHERE email = ?", UUID.class, email);
+    }
+
     private UUID seedCredential(UUID userId, String credentialId) {
         UUID id = UUID.randomUUID();
         jdbc.update("INSERT INTO webauthn_credentials (id, user_id, credential_id, public_key, transports) "
