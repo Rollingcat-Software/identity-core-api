@@ -7,6 +7,7 @@ import com.fivucsas.identity.application.port.input.RegisterUserUseCase;
 import com.fivucsas.identity.application.port.output.AuditLogPort;
 import com.fivucsas.identity.application.port.output.PasswordEncoderPort;
 import com.fivucsas.identity.application.port.output.TokenGenerationPort;
+import com.fivucsas.identity.application.port.output.UserRegistrationPort;
 import com.fivucsas.identity.domain.exception.DuplicateEmailException;
 import com.fivucsas.identity.domain.exception.TenantUserQuotaExceededException;
 import com.fivucsas.identity.domain.model.user.Email;
@@ -18,9 +19,6 @@ import com.fivucsas.identity.domain.repository.UserRepository;
 import com.fivucsas.identity.entity.RefreshToken;
 import com.fivucsas.identity.entity.Tenant;
 import com.fivucsas.identity.entity.TenantEmailDomain;
-import com.fivucsas.identity.entity.User;
-import com.fivucsas.identity.entity.UserStatus;
-import com.fivucsas.identity.service.RefreshTokenService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -49,7 +47,7 @@ public class RegisterUserService implements RegisterUserUseCase {
     private final TenantEmailDomainRepository tenantEmailDomainRepository;
     private final PasswordEncoderPort passwordEncoder;
     private final TokenGenerationPort tokenGenerator;
-    private final RefreshTokenService refreshTokenService;
+    private final UserRegistrationPort userRegistrationPort;
     private final AuditLogPort auditLogPort;
     private final com.fivucsas.identity.application.port.output.EventPublisherPort eventPublisher;
     private final com.fivucsas.identity.infrastructure.otp.OtpService otpService;
@@ -183,21 +181,20 @@ public class RegisterUserService implements RegisterUserUseCase {
         String hashedPasswordString = passwordEncoder.encode(command.getPassword());
         HashedPassword hashedPassword = HashedPassword.of(hashedPasswordString);
 
-        // Create user entity
-        User user = User.builder()
-            .email(email.getValue())
-            .passwordHash(hashedPassword.getValue())
-            .firstName(fullName.getFirstName())
-            .lastName(fullName.getLastName())
-            .tenant(targetTenant)
-            .status(UserStatus.ACTIVE)
-            .isBiometricEnrolled(false)
-            .verificationCount(0)
-            .build();
-
-        // Save user
-        User savedUser = userRepository.save(user);
-        // Capture the id once (keeps entity.User method-call surface minimal).
+        // Create + persist the user and mint its initial refresh token through the
+        // output port: the JPA entity is an infrastructure detail, this service
+        // only sees the pure domain model (UserDomainBoundaryTest).
+        UserRegistrationPort.RegistrationOutcome registered = userRegistrationPort.register(
+            new UserRegistrationPort.NewUserRegistration(
+                email.getValue(),
+                hashedPassword.getValue(),
+                fullName.getFirstName(),
+                fullName.getLastName(),
+                targetTenant.getId(),
+                command.getIpAddress(),
+                command.getUserAgent()));
+        com.fivucsas.identity.domain.model.user.User savedUser = registered.user();
+        // Capture the id once (keeps the domain method-call surface minimal).
         java.util.UUID newUserId = savedUser.getId();
         String newUserEmail = savedUser.getEmail();
         log.info("User registered successfully: {}", newUserId);
@@ -228,16 +225,13 @@ public class RegisterUserService implements RegisterUserUseCase {
             log.warn("Failed to send email verification code to: {}", newUserEmail, e);
         }
 
-        // Generate tokens
-        String accessToken = tokenGenerator.generateAccessToken(savedUser.getEmail());
-        RefreshToken refreshToken = refreshTokenService.createRefreshToken(
-            savedUser,
-            command.getIpAddress(),
-            command.getUserAgent()
-        );
+        // Generate tokens (the refresh token was minted by the registration port)
+        String accessToken = tokenGenerator.generateAccessToken(newUserEmail);
+        RefreshToken refreshToken = registered.refreshToken();
 
         // Map to response
-        UserResponse userResponse = com.fivucsas.identity.application.mapper.UserResponseMapper.toResponse(savedUser);
+        UserResponse userResponse = com.fivucsas.identity.application.mapper.UserResponseMapper
+            .fromDomain(savedUser, targetTenant.getName());
 
         return AuthenticationResponse.of(accessToken, refreshToken.getToken(), tokenGenerator.getExpirationMillis(), userResponse);
     }
