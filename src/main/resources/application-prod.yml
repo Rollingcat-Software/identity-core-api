@@ -62,6 +62,12 @@ spring:
 # CORS + WebAuthn + JWT-validation config (Production)
 # Single `app:` block — Spring's YAML loader rejects duplicate top-level keys.
 app:
+  # K5 / #297 — catch-all tenant for public self-registration when the email
+  # domain matches no tenant-owned mapping. Production has NO "default" tenant;
+  # the existing `fivucsas` tenant is the catch-all (verified ACTIVE). MUST also
+  # be listed in docker-compose.prod.yml's explicit environment: block. When the
+  # slug does not exist, startup logs a WARN and such signups get 422 (fail closed).
+  default-tenant-slug: ${APP_DEFAULT_TENANT_SLUG:fivucsas}
   # Public base URL of the web dashboard — used to build the guest
   # accept-invitation link emailed to recipients. Override with
   # APP_FRONTEND_BASE_URL in .env.prod if the dashboard host changes.

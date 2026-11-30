@@ -9,18 +9,33 @@
   caller-controlled. `RegisterUserService` used that asserted tenant as its FIRST
   resolution branch, so anyone could create an account in any tenant that does not
   enforce domain matching.
-- The asserted `TenantContext` is now ignored for the whole registration scope (and
-  cleared so it cannot scope the Hibernate `tenantFilter`/RLS either), then restored.
+- The asserted `TenantContext` is now ignored for the whole registration scope: the
+  registration runs inside `TenantFilterBypass.runWithoutTenantFilter(...)`, which
+  disables an already-enabled Hibernate `tenantFilter`, clears the context for the
+  repository calls and restores both (a raw `clear()` would leave a filter enabled by
+  an earlier call in the same Session scoping `countByTenantId`/`existsByEmail`).
   The tenant is resolved only from tenant-owned data: a verified/legacy email-domain
-  mapping, then the operator-provisioned `app.default-tenant-slug` catch-all, else the
-  registration is refused with `EmailDomainNotAllowedException`. Invitations remain
-  token-bound on `POST /api/v1/guests/accept` (the tenant is read off the invitation
-  row), and OAuth client-scoped sign-in carries its tenant on the verified client —
-  neither path calls this use case.
+  mapping, then the operator-provisioned catch-all tenant, else the registration is
+  refused with `EmailDomainNotAllowedException`. Invitations remain token-bound on
+  `POST /api/v1/guests/accept` (the tenant is read off the invitation row), and OAuth
+  client-scoped sign-in carries its tenant on the verified client — neither path
+  calls this use case.
+- Catch-all provisioning: production has NO `default` tenant, so the catch-all is the
+  existing ACTIVE tenant with slug `fivucsas`. `app.default-tenant-slug` now reads
+  `APP_DEFAULT_TENANT_SLUG` (code and prod default `fivucsas`); the var is forwarded in
+  `docker-compose.prod.yml`'s explicit `environment:` block (an `env_file:`-only var
+  never reaches the container). `DefaultTenantSlugStartupCheck` logs a clear WARN at
+  startup when the configured slug is blank, missing or not ACTIVE — it never crashes
+  the boot. Behaviour change: the web app must NOT rely on `X-Tenant-ID` for signup.
 - Tests: `RegisterUserServiceTest` (spoofed tenant ignored; refusal when nothing
-  resolves; verified domain still wins) and `RegisterTenantSpoofingHttpIT` (HTTP:
-  spoofed `X-Tenant-ID`/`X-Tenant-Slug`/Host land in the default tenant; invitation
-  token is accepted into its own tenant).
+  resolves; verified domain still wins), `RegisterDomainNotAllowedHttpSliceTest`
+  (no-Testcontainers HTTP slice: unmatched domain + missing catch-all → 422
+  `EMAIL_DOMAIN_NOT_ALLOWED` and `userRepository.save` never called),
+  `DefaultTenantSlugStartupCheckTest` (missing/blank/error cases warn without failing
+  startup) and `RegisterTenantSpoofingHttpIT` (HTTP: spoofed
+  `X-Tenant-ID`/`X-Tenant-Slug`/Host land in the default tenant; the Host case now sets
+  `serverName` so it actually exercises the host-spoof branch; invitation token is
+  accepted into its own tenant).
 
 ### 2026-11-13 - Cross-tenant isolation of user-scoped enrollment endpoints (security)
 

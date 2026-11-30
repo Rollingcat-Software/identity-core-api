@@ -109,7 +109,13 @@ class RegisterTenantSpoofingHttpIT {
         String spoofSlug = jdbc.queryForObject(
                 "SELECT slug FROM tenants WHERE id = ?", String.class, spoofTarget);
 
+        // MockMvc does NOT derive getServerName() from the Host header, so set it
+        // explicitly — otherwise the host-spoof branch is never exercised.
         mvc.perform(post("/api/v1/auth/register")
+                        .with(request -> {
+                            request.setServerName(spoofSlug + ".api.fivucsas.com");
+                            return request;
+                        })
                         .header("X-Tenant-Slug", spoofSlug)
                         .header("Host", spoofSlug + ".api.fivucsas.com")
                         .header("X-Forwarded-Host", spoofSlug + ".api.fivucsas.com")

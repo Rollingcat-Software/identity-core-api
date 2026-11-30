@@ -55,8 +55,16 @@ public class RegisterUserService implements RegisterUserUseCase {
     private final com.fivucsas.identity.infrastructure.otp.OtpService otpService;
     private final com.fivucsas.identity.infrastructure.email.EmailService emailService;
     private final com.fivucsas.identity.application.port.output.MemberRoleAssignmentPort memberRoleAssignmentPort;
+    private final com.fivucsas.identity.infrastructure.multitenancy.TenantFilterBypass tenantFilterBypass;
 
-    @Value("${app.default-tenant-slug:default}")
+    /**
+     * Slug of the operator-provisioned catch-all tenant an uninvited self-registration
+     * lands in when its email domain matches no tenant. Production uses the existing
+     * {@code fivucsas} tenant (there is NO {@code default} tenant in production).
+     * Override with {@code APP_DEFAULT_TENANT_SLUG}; provision the tenant before
+     * relying on it (a startup check warns when it is missing).
+     */
+    @Value("${app.default-tenant-slug:fivucsas}")
     private String defaultTenantSlug;
 
     @Override
@@ -73,19 +81,18 @@ public class RegisterUserService implements RegisterUserUseCase {
         // carries its tenant on the verified client. Neither calls this use case.
         // Suppress the asserted tenant for the whole registration so it cannot
         // scope queries (Hibernate tenantFilter / RLS) either, then restore it.
+        // TenantFilterBypass (not a raw TenantContext.clear()) is required: the
+        // aspects only ever ENABLE the filter, so a filter left enabled by an
+        // earlier call in the same Session would otherwise survive the clear and
+        // scope countByTenantId / existsByEmail to the caller's tenant (quota
+        // bypass / duplicate-email false negative). The bypass disables the
+        // filter, clears TenantContext for the duration and restores both.
         java.util.UUID assertedTenant =
                 com.fivucsas.identity.infrastructure.multitenancy.TenantContext.getCurrentTenant();
         if (assertedTenant != null) {
-            com.fivucsas.identity.infrastructure.multitenancy.TenantContext.clear();
             log.info("AUDIT: Ignoring request-asserted tenant {} for anonymous self-registration", assertedTenant);
         }
-        try {
-            return register(command);
-        } finally {
-            if (assertedTenant != null) {
-                com.fivucsas.identity.infrastructure.multitenancy.TenantContext.setCurrentTenant(assertedTenant);
-            }
-        }
+        return tenantFilterBypass.runWithoutTenantFilter(() -> register(command));
     }
 
     private AuthenticationResponse register(RegisterUserCommand command) {

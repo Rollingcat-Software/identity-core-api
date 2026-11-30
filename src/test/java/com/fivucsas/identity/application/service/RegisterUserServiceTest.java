@@ -87,6 +87,9 @@ class RegisterUserServiceTest {
     @Mock
     private com.fivucsas.identity.application.port.output.MemberRoleAssignmentPort memberRoleAssignmentPort;
 
+    @Mock
+    private com.fivucsas.identity.infrastructure.multitenancy.TenantFilterBypass tenantFilterBypass;
+
     @InjectMocks
     private RegisterUserService registerUserService;
 
@@ -147,6 +150,11 @@ class RegisterUserServiceTest {
         // = 100) for the existing happy-path tests. The dedicated quota
         // exceedance test below overrides this stub explicitly.
         lenient().when(userRepository.countByTenantId(any())).thenReturn(0L);
+        // F3: registration runs inside TenantFilterBypass (suppresses the
+        // request-asserted tenant for the repository calls). The unit test has no
+        // Hibernate Session, so pass the work straight through.
+        lenient().when(tenantFilterBypass.runWithoutTenantFilter(any()))
+            .thenAnswer(inv -> ((java.util.function.Supplier<?>) inv.getArgument(0)).get());
     }
 
     @Nested
