@@ -226,7 +226,7 @@ public class RegisterUserService implements RegisterUserUseCase {
         }
 
         // Generate tokens (the refresh token was minted by the registration port)
-        String accessToken = tokenGenerator.generateAccessToken(newUserEmail);
+        String accessToken = tokenGenerator.generateAccessToken(email.getValue());
         RefreshToken refreshToken = registered.refreshToken();
 
         // Map to response

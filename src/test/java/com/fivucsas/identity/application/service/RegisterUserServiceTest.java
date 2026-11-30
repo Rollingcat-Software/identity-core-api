@@ -43,6 +43,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
@@ -348,7 +349,8 @@ class RegisterUserServiceTest {
                 .lastName("O'Connor")
                 .build();
 
-            com.fivucsas.identity.domain.model.user.User userWithSpecialName = User.builder()
+            com.fivucsas.identity.domain.model.user.User userWithSpecialName =
+                com.fivucsas.identity.domain.model.user.User.builder()
                 .id(UUID.randomUUID())
                 .email("test@example.com")
                 .passwordHash(VALID_BCRYPT_HASH)
@@ -513,23 +515,7 @@ class RegisterUserServiceTest {
             when(passwordEncoder.encode(anyString())).thenReturn(VALID_BCRYPT_HASH);
             // Ensure the persisted User has an ID — RegisterUserService.execute()
             // immediately calls savedUser.getId().toString() for audit logging.
-            when(userRepository.save(any(User.class))).thenAnswer(inv -> {
-                User input = inv.getArgument(0);
-                return User.builder()
-                    .id(UUID.randomUUID())
-                    .email(input.getEmail())
-                    .passwordHash(input.getPasswordHash())
-                    .firstName(input.getFirstName())
-                    .lastName(input.getLastName())
-                    .tenant(input.getTenant())
-                    .status(input.getStatus())
-                    .isBiometricEnrolled(input.isBiometricEnrolled())
-                    .verificationCount(input.getVerificationCount())
-                    .createdAt(Instant.now())
-                    .updatedAt(Instant.now())
-                    .build();
-            });
-            when(tokenGenerator.generateAccessToken(emailAddress)).thenReturn("access-token");
+                        when(tokenGenerator.generateAccessToken(emailAddress)).thenReturn("access-token");
                     }
 
         @Test
@@ -547,9 +533,10 @@ class RegisterUserServiceTest {
             registerUserService.execute(registrationFor(emailAddress));
 
             // Then — saved user is on the Marmara tenant
-            ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
-            verify(userRepository).save(userCaptor.capture());
-            assertThat(userCaptor.getValue().getTenant().getId()).isEqualTo(MARMARA_TENANT_ID);
+            ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
+            verify(userRegistrationPort).register(userCaptor.capture());
+            assertThat(userCaptor.getValue().tenantId()).isEqualTo(MARMARA_TENANT_ID);
 
             // Legacy fall-back must NOT be consulted when new-table lookup hits.
             verify(tenantRepository, never()).findByLegacyDomainIgnoreCase(anyString());
@@ -600,10 +587,10 @@ class RegisterUserServiceTest {
             registerUserService.execute(registrationFor(emailAddress));
 
             // Then
-            ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
-            verify(userRepository).save(userCaptor.capture());
-            assertThat(userCaptor.getValue().getTenant().getId()).isEqualTo(MARMARA_TENANT_ID);
-            assertThat(userCaptor.getValue().getTenant().getSlug()).isEqualTo("marmara");
+            ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
+            verify(userRegistrationPort).register(userCaptor.capture());
+            assertThat(userCaptor.getValue().tenantId()).isEqualTo(MARMARA_TENANT_ID);
         }
 
         /**
@@ -646,9 +633,10 @@ class RegisterUserServiceTest {
 
                 registerUserService.execute(registrationFor(emailAddress));
 
-                ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
-                verify(userRepository).save(userCaptor.capture());
-                assertThat(userCaptor.getValue().getTenant().getId()).isEqualTo(MARMARA_TENANT_ID);
+                ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                    ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
+                verify(userRegistrationPort).register(userCaptor.capture());
+                assertThat(userCaptor.getValue().tenantId()).isEqualTo(MARMARA_TENANT_ID);
             }
 
             @Test
@@ -749,9 +737,10 @@ class RegisterUserServiceTest {
             verify(tenantEmailDomainRepository).findByIdEmailDomainIgnoreCaseAndVerifiedTrue("unknown.edu.tr");
             verify(tenantRepository).findByLegacyDomainIgnoreCase("unknown.edu.tr");
             // And the user landed on the default tenant resolved via slug.
-            ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
-            verify(userRepository).save(userCaptor.capture());
-            assertThat(userCaptor.getValue().getTenant().getSlug()).isEqualTo("test-tenant");
+            ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
+            verify(userRegistrationPort).register(userCaptor.capture());
+            assertThat(userCaptor.getValue().tenantId()).isEqualTo(testTenant.getId());
         }
     }
 
@@ -789,23 +778,7 @@ class RegisterUserServiceTest {
         private void stubRegistrationCollaborators(String emailAddress) {
             when(userRepository.existsByEmail(emailAddress)).thenReturn(false);
             when(passwordEncoder.encode(anyString())).thenReturn(VALID_BCRYPT_HASH);
-            when(userRepository.save(any(User.class))).thenAnswer(inv -> {
-                User input = inv.getArgument(0);
-                return User.builder()
-                    .id(UUID.randomUUID())
-                    .email(input.getEmail())
-                    .passwordHash(input.getPasswordHash())
-                    .firstName(input.getFirstName())
-                    .lastName(input.getLastName())
-                    .tenant(input.getTenant())
-                    .status(input.getStatus())
-                    .isBiometricEnrolled(input.isBiometricEnrolled())
-                    .verificationCount(input.getVerificationCount())
-                    .createdAt(Instant.now())
-                    .updatedAt(Instant.now())
-                    .build();
-            });
-            when(tokenGenerator.generateAccessToken(emailAddress)).thenReturn("access-token");
+                        when(tokenGenerator.generateAccessToken(emailAddress)).thenReturn("access-token");
                     }
 
         @Test
@@ -822,9 +795,10 @@ class RegisterUserServiceTest {
 
             registerUserService.execute(registrationFor(emailAddress));
 
-            ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
-            verify(userRepository).save(userCaptor.capture());
-            assertThat(userCaptor.getValue().getTenant().getId())
+            ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
+            verify(userRegistrationPort).register(userCaptor.capture());
+            assertThat(userCaptor.getValue().tenantId())
                 .isEqualTo(testTenant.getId())
                 .isNotEqualTo(SPOOFED_TENANT_ID);
             // The asserted tenant id was never even looked up or used.
@@ -875,9 +849,10 @@ class RegisterUserServiceTest {
 
             registerUserService.execute(registrationFor(emailAddress));
 
-            ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
-            verify(userRepository).save(userCaptor.capture());
-            assertThat(userCaptor.getValue().getTenant().getId()).isEqualTo(marmara.getId());
+            ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
+            verify(userRegistrationPort).register(userCaptor.capture());
+            assertThat(userCaptor.getValue().tenantId()).isEqualTo(marmara.getId());
             verify(tenantRepository, never()).findById(SPOOFED_TENANT_ID);
         }
     }

@@ -151,7 +151,7 @@ class RegisterDomainNotAllowedHttpSliceTest {
                 tenantEmailDomainRepository,
                 mock(PasswordEncoderPort.class),
                 tokenGenerator,
-                refreshTokenService,
+                mock(com.fivucsas.identity.application.port.output.UserRegistrationPort.class),
                 auditLogPort,
                 mock(EventPublisherPort.class),
                 otpService,
