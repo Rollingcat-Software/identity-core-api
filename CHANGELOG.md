@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+### 2026-11-30 - K5: anonymous registration no longer trusts request-asserted tenant (security, #297)
+
+- `POST /api/v1/auth/register` is public, so `X-Tenant-ID`, `X-Tenant-Slug` and the
+  Host/subdomain — recorded into `TenantContext` by `TenantContextFilter` — are
+  caller-controlled. `RegisterUserService` used that asserted tenant as its FIRST
+  resolution branch, so anyone could create an account in any tenant that does not
+  enforce domain matching.
+- The asserted `TenantContext` is now ignored for the whole registration scope: the
+  registration runs inside `TenantFilterBypass.runWithoutTenantFilter(...)`, which
+  disables an already-enabled Hibernate `tenantFilter`, clears the context for the
+  repository calls and restores both (a raw `clear()` would leave a filter enabled by
+  an earlier call in the same Session scoping `countByTenantId`/`existsByEmail`).
+  The tenant is resolved only from tenant-owned data: a verified/legacy email-domain
+  mapping, then the operator-provisioned catch-all tenant, else the registration is
+  refused with `EmailDomainNotAllowedException`. Invitations remain token-bound on
+  `POST /api/v1/guests/accept` (the tenant is read off the invitation row), and OAuth
+  client-scoped sign-in carries its tenant on the verified client — neither path
+  calls this use case.
+- Catch-all provisioning: production has NO `default` tenant, so the catch-all is the
+  existing ACTIVE tenant with slug `fivucsas`. `app.default-tenant-slug` now reads
+  `APP_DEFAULT_TENANT_SLUG` (code and prod default `fivucsas`); the var is forwarded in
+  `docker-compose.prod.yml`'s explicit `environment:` block (an `env_file:`-only var
+  never reaches the container). `DefaultTenantSlugStartupCheck` logs a clear WARN at
+  startup when the configured slug is blank, missing or not ACTIVE — it never crashes
+  the boot. Behaviour change: the web app must NOT rely on `X-Tenant-ID` for signup.
+- Tests: `RegisterUserServiceTest` (spoofed tenant ignored; refusal when nothing
+  resolves; verified domain still wins), `RegisterDomainNotAllowedHttpSliceTest`
+  (no-Testcontainers HTTP slice: unmatched domain + missing catch-all → 422
+  `EMAIL_DOMAIN_NOT_ALLOWED` and `userRepository.save` never called),
+  `DefaultTenantSlugStartupCheckTest` (missing/blank/error cases warn without failing
+  startup) and `RegisterTenantSpoofingHttpIT` (HTTP: spoofed
+  `X-Tenant-ID`/`X-Tenant-Slug`/Host land in the default tenant; the Host case now sets
+  `serverName` so it actually exercises the host-spoof branch; invitation token is
+  accepted into its own tenant).
 ### 2026-11-30 - Per-factor login lockout (defect K3, security)
 
 - The 5-attempt lockout counter was account-wide and ANY successful factor reset it. A caller who

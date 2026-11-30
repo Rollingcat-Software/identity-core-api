@@ -7,6 +7,7 @@ import com.fivucsas.identity.application.port.input.RegisterUserUseCase;
 import com.fivucsas.identity.application.port.output.AuditLogPort;
 import com.fivucsas.identity.application.port.output.PasswordEncoderPort;
 import com.fivucsas.identity.application.port.output.TokenGenerationPort;
+import com.fivucsas.identity.application.port.output.UserRegistrationPort;
 import com.fivucsas.identity.domain.exception.DuplicateEmailException;
 import com.fivucsas.identity.domain.exception.TenantUserQuotaExceededException;
 import com.fivucsas.identity.domain.model.user.Email;
@@ -18,9 +19,6 @@ import com.fivucsas.identity.domain.repository.UserRepository;
 import com.fivucsas.identity.entity.RefreshToken;
 import com.fivucsas.identity.entity.Tenant;
 import com.fivucsas.identity.entity.TenantEmailDomain;
-import com.fivucsas.identity.entity.User;
-import com.fivucsas.identity.entity.UserStatus;
-import com.fivucsas.identity.service.RefreshTokenService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -49,19 +47,53 @@ public class RegisterUserService implements RegisterUserUseCase {
     private final TenantEmailDomainRepository tenantEmailDomainRepository;
     private final PasswordEncoderPort passwordEncoder;
     private final TokenGenerationPort tokenGenerator;
-    private final RefreshTokenService refreshTokenService;
+    private final UserRegistrationPort userRegistrationPort;
     private final AuditLogPort auditLogPort;
     private final com.fivucsas.identity.application.port.output.EventPublisherPort eventPublisher;
     private final com.fivucsas.identity.infrastructure.otp.OtpService otpService;
     private final com.fivucsas.identity.infrastructure.email.EmailService emailService;
     private final com.fivucsas.identity.application.port.output.MemberRoleAssignmentPort memberRoleAssignmentPort;
+    private final com.fivucsas.identity.infrastructure.multitenancy.TenantFilterBypass tenantFilterBypass;
 
-    @Value("${app.default-tenant-slug:default}")
+    /**
+     * Slug of the operator-provisioned catch-all tenant an uninvited self-registration
+     * lands in when its email domain matches no tenant. Production uses the existing
+     * {@code fivucsas} tenant (there is NO {@code default} tenant in production).
+     * Override with {@code APP_DEFAULT_TENANT_SLUG}; provision the tenant before
+     * relying on it (a startup check warns when it is missing).
+     */
+    @Value("${app.default-tenant-slug:fivucsas}")
     private String defaultTenantSlug;
 
     @Override
     @Transactional
     public AuthenticationResponse execute(RegisterUserCommand command) {
+        // K5 (issue #297): this endpoint is PUBLIC and unauthenticated, so anything
+        // the request asserts about its tenant — X-Tenant-ID, X-Tenant-Slug or a
+        // Host/subdomain — is caller-controlled and MUST NOT pick the tenant.
+        // (TenantContextFilter records such an assertion; before this fix it was
+        // the first resolution branch below, so anyone could register into any
+        // tenant.) The trusted non-default entry paths are separate endpoints:
+        // invitations are token-bound on POST /guests/accept (GuestLifecycleService
+        // reads the tenant off the invitation row) and OAuth client-scoped sign-in
+        // carries its tenant on the verified client. Neither calls this use case.
+        // Suppress the asserted tenant for the whole registration so it cannot
+        // scope queries (Hibernate tenantFilter / RLS) either, then restore it.
+        // TenantFilterBypass (not a raw TenantContext.clear()) is required: the
+        // aspects only ever ENABLE the filter, so a filter left enabled by an
+        // earlier call in the same Session would otherwise survive the clear and
+        // scope countByTenantId / existsByEmail to the caller's tenant (quota
+        // bypass / duplicate-email false negative). The bypass disables the
+        // filter, clears TenantContext for the duration and restores both.
+        java.util.UUID assertedTenant =
+                com.fivucsas.identity.infrastructure.multitenancy.TenantContext.getCurrentTenant();
+        if (assertedTenant != null) {
+            log.info("AUDIT: Ignoring request-asserted tenant {} for anonymous self-registration", assertedTenant);
+        }
+        return tenantFilterBypass.runWithoutTenantFilter(() -> register(command));
+    }
+
+    private AuthenticationResponse register(RegisterUserCommand command) {
         log.info("Registering new user: {}", command.getEmail());
 
         // Validate email uniqueness
@@ -73,44 +105,32 @@ public class RegisterUserService implements RegisterUserUseCase {
         Email email = Email.of(command.getEmail());
         FullName fullName = FullName.of(command.getFirstName(), command.getLastName());
 
-        // Resolve tenant. Order of precedence:
-        //   1. Explicit TenantContext (e.g. invitation flow, multi-tenant header).
-        //   2. tenant_email_domains (V44) — multi-domain lookup keyed on the
-        //      domain part of the user's email; this is the canonical path.
-        //   3. Legacy tenants.domain column — single-domain fall-back during
-        //      V44 rollout so tenants whose admin has not yet migrated to
-        //      tenant_email_domains continue to resolve correctly.
-        //   4. Explicit "default" tenant (configurable slug) — opt-in catch-all
+        // Resolve tenant from TRUSTED, tenant-owned data only (K5 / #297). Order:
+        //   1. tenant_email_domains (V44) — multi-domain lookup keyed on the
+        //      domain part of the user's email; only VERIFIED rows auto-bind
+        //      (V63), so a self-service tenant's unproven claim cannot capture
+        //      other people's signups.
+        //   2. Legacy tenants.domain column — single-domain fall-back during
+        //      V44 rollout; admin-configured, not request-controlled.
+        //   3. Explicit "default" tenant (configurable slug) — opt-in catch-all
         //      that an operator must deliberately provision.
-        // FAIL-CLOSED (security fix): if NONE of the above resolves, registration
-        // is REJECTED. The previous final fallback —
-        // tenantRepository.findAll().stream().findFirst() — silently dropped an
-        // unmatched-domain self-registration into an ARBITRARY real tenant
-        // (whichever row sorted first; a red-team registered into "Marmara
-        // University" this way). An open self-registration must never join a
-        // tenant it cannot be matched to; the caller must use a matched domain or
-        // an explicit tenant/clientId (TenantContext).
+        // The request-asserted TenantContext is deliberately NOT consulted: it is
+        // caller-controlled on this anonymous endpoint (see execute()).
+        // FAIL-CLOSED: if NONE of the above resolves, registration is REJECTED
+        // rather than joining an arbitrary tenant.
         // Tracks whether the tenant was AUTO-BOUND from a VERIFIED email domain
-        // (V63/V64). Only that path triggers default-role-on-join — an explicit
-        // tenant context (invitation/header) or the default-tenant fallback do
-        // not auto-provision a member role.
+        // (V63/V64). Only that path triggers default-role-on-join; the
+        // default-tenant fallback does not auto-provision a member role.
         boolean[] autoBoundViaVerifiedDomain = {false};
-        Tenant defaultTenant;
-        java.util.UUID contextTenantId = com.fivucsas.identity.infrastructure.multitenancy.TenantContext.getCurrentTenant();
-        if (contextTenantId != null) {
-            defaultTenant = tenantRepository.findById(contextTenantId)
-                .orElseThrow(() -> new com.fivucsas.identity.domain.exception.TenantNotFoundException(contextTenantId.toString()));
-        } else {
-            defaultTenant = resolveTenantByEmailDomain(email.getDomain(), autoBoundViaVerifiedDomain)
-                .or(() -> tenantRepository.findBySlug(defaultTenantSlug))
-                .orElseThrow(() -> {
-                    log.warn("AUDIT: Registration refused — no tenant context, no email-domain match for '{}', "
-                            + "and no '{}' catch-all tenant. Self-registration will NOT join an arbitrary tenant.",
-                        email.getDomain(), defaultTenantSlug);
-                    return new com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException(
-                        email.getDomain());
-                });
-        }
+        Tenant targetTenant = resolveTenantByEmailDomain(email.getDomain(), autoBoundViaVerifiedDomain)
+            .or(() -> tenantRepository.findBySlug(defaultTenantSlug))
+            .orElseThrow(() -> {
+                log.warn("AUDIT: Registration refused — no email-domain match for '{}' "
+                        + "and no '{}' catch-all tenant. Self-registration will NOT join an arbitrary tenant.",
+                    email.getDomain(), defaultTenantSlug);
+                return new com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException(
+                    email.getDomain());
+            });
 
         // V62 — opt-in email-domain enforcement. When the resolved/targeted
         // tenant has enforce_domain_matching=true, the registrant's email
@@ -124,18 +144,18 @@ public class RegisterUserService implements RegisterUserUseCase {
         // Note: a domain belongs to at most ONE tenant (ux_tenant_email_domains_domain),
         // so we scope the membership check to the resolved tenant's id — a
         // domain owned by a DIFFERENT tenant must not satisfy this tenant's gate.
-        if (defaultTenant.isEnforceDomainMatching()) {
+        if (targetTenant.isEnforceDomainMatching()) {
             String emailDomain = email.getDomain();
             // Only VERIFIED domains (V63) satisfy the gate — a self-service tenant's
             // unverified claim must not let arbitrary registrants in.
             boolean domainAllowed = emailDomain != null
                 && tenantEmailDomainRepository.findByIdEmailDomainIgnoreCaseAndVerifiedTrue(emailDomain)
                     .map(TenantEmailDomain::getTenantId)
-                    .filter(ownerTenantId -> ownerTenantId.equals(defaultTenant.getId()))
+                    .filter(ownerTenantId -> ownerTenantId.equals(targetTenant.getId()))
                     .isPresent();
             if (!domainAllowed) {
                 log.warn("AUDIT: Registration refused — email domain '{}' not allowed for "
-                        + "tenant {} (enforce_domain_matching=true)", emailDomain, defaultTenant.getId());
+                        + "tenant {} (enforce_domain_matching=true)", emailDomain, targetTenant.getId());
                 throw new com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException(emailDomain);
             }
         }
@@ -149,11 +169,11 @@ public class RegisterUserService implements RegisterUserUseCase {
         // land on N == max_users will be caught by the next attempt (we
         // check >= so we never silently exceed by more than one within the
         // same transaction window).
-        long currentUserCount = userRepository.countByTenantId(defaultTenant.getId());
-        if (currentUserCount >= defaultTenant.getMaxUsers()) {
+        long currentUserCount = userRepository.countByTenantId(targetTenant.getId());
+        if (currentUserCount >= targetTenant.getMaxUsers()) {
             log.warn("AUDIT: Registration refused — tenant quota exceeded, tenantId={}, currentUsers={}, maxUsers={}",
-                defaultTenant.getId(), currentUserCount, defaultTenant.getMaxUsers());
-            throw new TenantUserQuotaExceededException(defaultTenant.getMaxUsers());
+                targetTenant.getId(), currentUserCount, targetTenant.getMaxUsers());
+            throw new TenantUserQuotaExceededException(targetTenant.getMaxUsers());
         }
 
         // Hash password (deferred until AFTER the quota gate so a flooded
@@ -161,21 +181,20 @@ public class RegisterUserService implements RegisterUserUseCase {
         String hashedPasswordString = passwordEncoder.encode(command.getPassword());
         HashedPassword hashedPassword = HashedPassword.of(hashedPasswordString);
 
-        // Create user entity
-        User user = User.builder()
-            .email(email.getValue())
-            .passwordHash(hashedPassword.getValue())
-            .firstName(fullName.getFirstName())
-            .lastName(fullName.getLastName())
-            .tenant(defaultTenant)
-            .status(UserStatus.ACTIVE)
-            .isBiometricEnrolled(false)
-            .verificationCount(0)
-            .build();
-
-        // Save user
-        User savedUser = userRepository.save(user);
-        // Capture the id once (keeps entity.User method-call surface minimal).
+        // Create + persist the user and mint its initial refresh token through the
+        // output port: the JPA entity is an infrastructure detail, this service
+        // only sees the pure domain model (UserDomainBoundaryTest).
+        UserRegistrationPort.RegistrationOutcome registered = userRegistrationPort.register(
+            new UserRegistrationPort.NewUserRegistration(
+                email.getValue(),
+                hashedPassword.getValue(),
+                fullName.getFirstName(),
+                fullName.getLastName(),
+                targetTenant.getId(),
+                command.getIpAddress(),
+                command.getUserAgent()));
+        com.fivucsas.identity.domain.model.user.User savedUser = registered.user();
+        // Capture the id once (keeps the domain method-call surface minimal).
         java.util.UUID newUserId = savedUser.getId();
         String newUserEmail = savedUser.getEmail();
         log.info("User registered successfully: {}", newUserId);
@@ -189,10 +208,10 @@ public class RegisterUserService implements RegisterUserUseCase {
         // rolls back the registration (the adapter swallows + logs).
         if (autoBoundViaVerifiedDomain[0]) {
             String assignedRole = memberRoleAssignmentPort.assignDefaultMemberRole(
-                    newUserId, defaultTenant.getId());
+                    newUserId, targetTenant.getId());
             if (assignedRole != null) {
                 log.info("Assigned default member role '{}' to auto-joined user {} (tenant {})",
-                        assignedRole, newUserId, defaultTenant.getId());
+                        assignedRole, newUserId, targetTenant.getId());
             }
         }
 
@@ -206,16 +225,13 @@ public class RegisterUserService implements RegisterUserUseCase {
             log.warn("Failed to send email verification code to: {}", newUserEmail, e);
         }
 
-        // Generate tokens
-        String accessToken = tokenGenerator.generateAccessToken(savedUser.getEmail());
-        RefreshToken refreshToken = refreshTokenService.createRefreshToken(
-            savedUser,
-            command.getIpAddress(),
-            command.getUserAgent()
-        );
+        // Generate tokens (the refresh token was minted by the registration port)
+        String accessToken = tokenGenerator.generateAccessToken(email.getValue());
+        RefreshToken refreshToken = registered.refreshToken();
 
         // Map to response
-        UserResponse userResponse = com.fivucsas.identity.application.mapper.UserResponseMapper.toResponse(savedUser);
+        UserResponse userResponse = com.fivucsas.identity.application.mapper.UserResponseMapper
+            .fromDomain(savedUser, targetTenant.getName());
 
         return AuthenticationResponse.of(accessToken, refreshToken.getToken(), tokenGenerator.getExpirationMillis(), userResponse);
     }
