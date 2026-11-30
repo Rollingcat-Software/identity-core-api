@@ -226,6 +226,14 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
             }
         }
 
+        // SECURITY (defect K3): the PASSWORD factor has its own lock. Reject here
+        // when it is locked — a FACE lock must NOT block the password, and a
+        // password success must not clear FACE strikes (see recordSuccess below).
+        if (layer1IsPassword) {
+            loginAccountStateGuard.enforceFactorAllowed(
+                    user.getId(), AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress());
+        }
+
         if (layer1IsPassword && !passwordEncoder.matches(command.getPassword(), user.getPasswordHash())) {
             // SECURITY (2026-06-01): record the failed attempt in its OWN committed
             // transaction (LoginAccountStateGuard, REQUIRES_NEW) so the strike
@@ -234,8 +242,10 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
             // and was discarded when it threw InvalidCredentialsException — so the
             // 5-strike lockout never actually persisted (confirmed on staging:
             // 6 wrong passwords left failed_login_attempts=0).
+            // SECURITY (defect K3): the strike is recorded on the PASSWORD factor
+            // only, so it can never reset another factor's counter.
             boolean justLocked = loginAccountStateGuard.recordFailedAttempt(
-                    user.getId(), command.getEmail(), command.getIpAddress());
+                    user.getId(), AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress());
             log.warn("AUDIT: Login failed — email={}, reason: invalid_password, ip={}",
                     command.getEmail(), command.getIpAddress());
             // P0-#5: when this attempt triggered the lockout, surface AccountLocked
@@ -244,6 +254,15 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
                 throw new AccountLockedException(LOCKOUT_DURATION.getSeconds());
             }
             throw new InvalidCredentialsException();
+        }
+
+        // SECURITY (defect K3): a successful factor clears only ITS OWN strikes.
+        // PASSWORD succeeding here must not reset a FACE counter (that was the
+        // unlimited-FACE-attempts bug). All counters are cleared only when the
+        // whole flow completes — recordFlowCompleted() below for a single-factor
+        // login, or completeMfa() for a multi-step flow.
+        if (layer1IsPassword) {
+            loginAccountStateGuard.recordSuccess(user.getId(), AuthMethodType.PASSWORD);
         }
 
         // Successful login — reset failed attempts and record login metadata
@@ -407,6 +426,9 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         // reflects the verified Layer-1 factor: "pwd" for a PASSWORD Layer-1
         // (the only single-step case in practice — an identifier-first Layer-1
         // always contributes its own runnable step and goes through MFA-pending).
+        // SECURITY (defect K3): the whole flow completed with no remaining step,
+        // so every factor's strikes are cleared here (and only here).
+        loginAccountStateGuard.recordFlowCompleted(user.getId());
         List<String> amr = layer1IsPassword ? List.of("pwd") : amrFor(layer1Methods);
         String accessToken = tokenGenerator.generateAccessToken(user.getEmail(), amr);
         RefreshToken refreshToken = refreshTokenService.createRefreshToken(

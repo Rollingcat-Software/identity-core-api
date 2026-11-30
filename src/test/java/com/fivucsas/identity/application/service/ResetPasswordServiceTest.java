@@ -27,6 +27,7 @@ class ResetPasswordServiceTest {
     @Mock private PasswordEncoderPort passwordEncoder;
     @Mock private EmailServicePort emailServicePort;
     @Mock private AuditLogPort auditLogPort;
+    @Mock private LoginAccountStateGuard loginAccountStateGuard;
 
     @InjectMocks
     private ResetPasswordService service;
@@ -57,6 +58,8 @@ class ResetPasswordServiceTest {
         verify(user).resetPassword("valid-token", "hashed-password");
         verify(user).resetFailedLoginAttempts();
         verify(userRepository).save(user);
+        // Defect K3: a password reset clears every per-factor strike/lock.
+        verify(loginAccountStateGuard).recordFlowCompleted(userId);
         verify(emailServicePort).sendSecurityAlert(eq("user@test.com"), eq("Test User"), anyString());
         verify(auditLogPort).logSecurityEvent(
                 eq(userId.toString()), eq("PASSWORD_RESET_SUCCESS"), eq("127.0.0.1"), anyString());

@@ -29,6 +29,7 @@ public class ResetPasswordService implements ResetPasswordUseCase {
     private final PasswordEncoderPort passwordEncoder;
     private final EmailServicePort emailServicePort;
     private final AuditLogPort auditLogPort;
+    private final LoginAccountStateGuard loginAccountStateGuard;
 
     @Override
     @Transactional
@@ -80,6 +81,10 @@ public class ResetPasswordService implements ResetPasswordUseCase {
 
         // Reset failed login attempts (account might have been locked)
         user.resetFailedLoginAttempts();
+        // SECURITY (defect K3): a password reset also clears every per-factor
+        // strike/lock, otherwise a locked FACE would keep blocking the user after
+        // they proved control of the mailbox and set a new password.
+        loginAccountStateGuard.recordFlowCompleted(user.getId());
 
         userRepository.save(user);
 
