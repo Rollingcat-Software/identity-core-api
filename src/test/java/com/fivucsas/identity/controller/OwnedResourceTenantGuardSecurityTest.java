@@ -99,7 +99,8 @@ class OwnedResourceTenantGuardSecurityTest {
     @TestConfiguration
     @EnableMethodSecurity
     @Import({DeviceController.class, UserController.class, ManageDeviceService.class,
-            WebAuthnCredentialService.class, TenantScopeResolver.class})
+            WebAuthnCredentialService.class, TenantScopeResolver.class,
+            com.fivucsas.identity.security.TrustedProxyIpResolver.class})
     static class Config {
         // Shared by the RBAC service and UserController.
         @Bean UserRepository userRepository() { return mock(UserRepository.class); }

@@ -33,6 +33,7 @@ import com.fivucsas.identity.repository.UserEnrollmentRepository;
 import com.fivucsas.identity.security.JwtAuthenticationFilter;
 import com.fivucsas.identity.security.RateLimitService;
 import com.fivucsas.identity.security.TotpSecretCipher;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import com.fivucsas.identity.service.RefreshTokenService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -41,6 +42,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.context.annotation.Import;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
@@ -81,6 +83,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         })
 @ActiveProfiles("test")
 @AutoConfigureMockMvc(addFilters = false)
+@Import(TrustedProxyIpResolver.class)
 @DisplayName("K5: unmatched signup without a catch-all tenant returns 422 and saves nobody")
 class RegisterDomainNotAllowedHttpSliceTest {
 
