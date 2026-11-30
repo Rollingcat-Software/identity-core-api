@@ -20,11 +20,12 @@ import com.fivucsas.identity.infrastructure.otp.OtpService;
 import com.fivucsas.identity.infrastructure.sms.SmsService;
 import com.fivucsas.identity.security.JwtAuthenticationFilter;
 import com.fivucsas.identity.security.RateLimitService;
-import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import com.fivucsas.identity.security.TenantScopeResolver;
 import jakarta.persistence.EntityNotFoundException;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.annotation.Import;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
@@ -52,6 +53,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
             org.springframework.boot.autoconfigure.security.servlet.SecurityFilterAutoConfiguration.class
         })
 @ActiveProfiles("test")
+@Import(TrustedProxyIpResolver.class)
 @AutoConfigureMockMvc(addFilters = false)
 @DisplayName("Verification Controller Tests")
 class VerificationControllerTest {
@@ -69,8 +71,6 @@ class VerificationControllerTest {
     @MockBean private JwtAuthenticationFilter jwtAuthenticationFilter;
     @MockBean private UserDetailsService userDetailsService;
     @MockBean private RateLimitService rateLimitService;
-    // Slice-level proxy trust boundary used by RateLimitFilter / RateLimitInterceptor.
-    @MockBean private TrustedProxyIpResolver trustedProxyIpResolver;
     @MockBean private PasswordEncoder passwordEncoder;
     @MockBean private CachePort cachePort;
     @MockBean private RedisConnectionFactory redisConnectionFactory;

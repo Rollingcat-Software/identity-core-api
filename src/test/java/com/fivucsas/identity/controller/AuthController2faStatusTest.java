@@ -28,12 +28,13 @@ import com.fivucsas.identity.repository.MfaSessionRepository;
 import com.fivucsas.identity.repository.UserEnrollmentRepository;
 import com.fivucsas.identity.security.JwtAuthenticationFilter;
 import com.fivucsas.identity.security.RateLimitService;
-import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import com.fivucsas.identity.security.TotpSecretCipher;
 import com.fivucsas.identity.service.RefreshTokenService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.annotation.Import;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
@@ -92,6 +93,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
                 org.springframework.boot.autoconfigure.security.servlet.SecurityFilterAutoConfiguration.class
         })
 @ActiveProfiles("test")
+@Import(TrustedProxyIpResolver.class)
 @AutoConfigureMockMvc(addFilters = false)
 @DisplayName("AuthController — /verify* and /2fa/verify* HTTP status corrections (P1)")
 class AuthController2faStatusTest {
@@ -112,8 +114,6 @@ class AuthController2faStatusTest {
     @MockBean private JwtAuthenticationFilter jwtAuthenticationFilter;
     @MockBean private UserDetailsService userDetailsService;
     @MockBean private RateLimitService rateLimitService;
-    // Slice-level proxy trust boundary used by RateLimitFilter / RateLimitInterceptor.
-    @MockBean private TrustedProxyIpResolver trustedProxyIpResolver;
 
     // Repositories.
     @MockBean private TenantRepository tenantRepository;

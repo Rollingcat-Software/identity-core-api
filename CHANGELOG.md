@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### 2026-11-30 - X-Forwarded-For trusted only from the measured proxy network (security)
+
+- Every per-IP rate-limit bucket and audit record is keyed by
+  `security.TrustedProxyIpResolver` instead of the left-most `X-Forwarded-For` token.
+  The TCP peer must be in `app.security.trusted-proxies` before XFF is read at all; XFF
+  is then walked right-to-left and the first untrusted hop wins. A client can no longer
+  mint a fresh bucket per request (which had disabled the login and MFA-step limits).
+- Production defaults are aligned with the measured topology: the proxy network
+  `172.18.0.0/16` plus loopback, in both `docker-compose.prod.yml` and
+  `application-prod.yml`. Other containers on `backend` (`172.19.0.0/16`) are not
+  proxies and keep their XFF ignored. A wrong value fails closed (all clients share
+  Traefik's bucket).
+- A non-proxy peer that sends XFF is logged at WARN at most once per peer per hour
+  (bounded de-duplication map); the header content itself is never logged.
+- Tests: `TrustedProxyIpResolverTest`; all 14 `@WebMvcTest` slices mock the resolver
+  bean that `RateLimitFilter`/`RateLimitInterceptor` now require.
+
 ### 2026-11-13 - Cross-tenant isolation of user-scoped enrollment endpoints (security)
 
 - A TENANT_ADMIN of tenant A could read `GET /api/v1/users/{id}/enrollments` of a tenant-B user
