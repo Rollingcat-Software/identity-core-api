@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### 2026-11-30 - K5: anonymous registration no longer trusts request-asserted tenant (security, #297)
+
+- `POST /api/v1/auth/register` is public, so `X-Tenant-ID`, `X-Tenant-Slug` and the
+  Host/subdomain — recorded into `TenantContext` by `TenantContextFilter` — are
+  caller-controlled. `RegisterUserService` used that asserted tenant as its FIRST
+  resolution branch, so anyone could create an account in any tenant that does not
+  enforce domain matching.
+- The asserted `TenantContext` is now ignored for the whole registration scope (and
+  cleared so it cannot scope the Hibernate `tenantFilter`/RLS either), then restored.
+  The tenant is resolved only from tenant-owned data: a verified/legacy email-domain
+  mapping, then the operator-provisioned `app.default-tenant-slug` catch-all, else the
+  registration is refused with `EmailDomainNotAllowedException`. Invitations remain
+  token-bound on `POST /api/v1/guests/accept` (the tenant is read off the invitation
+  row), and OAuth client-scoped sign-in carries its tenant on the verified client —
+  neither path calls this use case.
+- Tests: `RegisterUserServiceTest` (spoofed tenant ignored; refusal when nothing
+  resolves; verified domain still wins) and `RegisterTenantSpoofingHttpIT` (HTTP:
+  spoofed `X-Tenant-ID`/`X-Tenant-Slug`/Host land in the default tenant; invitation
+  token is accepted into its own tenant).
+
 ### 2026-11-13 - Cross-tenant isolation of user-scoped enrollment endpoints (security)
 
 - A TENANT_ADMIN of tenant A could read `GET /api/v1/users/{id}/enrollments` of a tenant-B user

@@ -62,6 +62,33 @@ public class RegisterUserService implements RegisterUserUseCase {
     @Override
     @Transactional
     public AuthenticationResponse execute(RegisterUserCommand command) {
+        // K5 (issue #297): this endpoint is PUBLIC and unauthenticated, so anything
+        // the request asserts about its tenant — X-Tenant-ID, X-Tenant-Slug or a
+        // Host/subdomain — is caller-controlled and MUST NOT pick the tenant.
+        // (TenantContextFilter records such an assertion; before this fix it was
+        // the first resolution branch below, so anyone could register into any
+        // tenant.) The trusted non-default entry paths are separate endpoints:
+        // invitations are token-bound on POST /guests/accept (GuestLifecycleService
+        // reads the tenant off the invitation row) and OAuth client-scoped sign-in
+        // carries its tenant on the verified client. Neither calls this use case.
+        // Suppress the asserted tenant for the whole registration so it cannot
+        // scope queries (Hibernate tenantFilter / RLS) either, then restore it.
+        java.util.UUID assertedTenant =
+                com.fivucsas.identity.infrastructure.multitenancy.TenantContext.getCurrentTenant();
+        if (assertedTenant != null) {
+            com.fivucsas.identity.infrastructure.multitenancy.TenantContext.clear();
+            log.info("AUDIT: Ignoring request-asserted tenant {} for anonymous self-registration", assertedTenant);
+        }
+        try {
+            return register(command);
+        } finally {
+            if (assertedTenant != null) {
+                com.fivucsas.identity.infrastructure.multitenancy.TenantContext.setCurrentTenant(assertedTenant);
+            }
+        }
+    }
+
+    private AuthenticationResponse register(RegisterUserCommand command) {
         log.info("Registering new user: {}", command.getEmail());
 
         // Validate email uniqueness
@@ -73,44 +100,32 @@ public class RegisterUserService implements RegisterUserUseCase {
         Email email = Email.of(command.getEmail());
         FullName fullName = FullName.of(command.getFirstName(), command.getLastName());
 
-        // Resolve tenant. Order of precedence:
-        //   1. Explicit TenantContext (e.g. invitation flow, multi-tenant header).
-        //   2. tenant_email_domains (V44) — multi-domain lookup keyed on the
-        //      domain part of the user's email; this is the canonical path.
-        //   3. Legacy tenants.domain column — single-domain fall-back during
-        //      V44 rollout so tenants whose admin has not yet migrated to
-        //      tenant_email_domains continue to resolve correctly.
-        //   4. Explicit "default" tenant (configurable slug) — opt-in catch-all
+        // Resolve tenant from TRUSTED, tenant-owned data only (K5 / #297). Order:
+        //   1. tenant_email_domains (V44) — multi-domain lookup keyed on the
+        //      domain part of the user's email; only VERIFIED rows auto-bind
+        //      (V63), so a self-service tenant's unproven claim cannot capture
+        //      other people's signups.
+        //   2. Legacy tenants.domain column — single-domain fall-back during
+        //      V44 rollout; admin-configured, not request-controlled.
+        //   3. Explicit "default" tenant (configurable slug) — opt-in catch-all
         //      that an operator must deliberately provision.
-        // FAIL-CLOSED (security fix): if NONE of the above resolves, registration
-        // is REJECTED. The previous final fallback —
-        // tenantRepository.findAll().stream().findFirst() — silently dropped an
-        // unmatched-domain self-registration into an ARBITRARY real tenant
-        // (whichever row sorted first; a red-team registered into "Marmara
-        // University" this way). An open self-registration must never join a
-        // tenant it cannot be matched to; the caller must use a matched domain or
-        // an explicit tenant/clientId (TenantContext).
+        // The request-asserted TenantContext is deliberately NOT consulted: it is
+        // caller-controlled on this anonymous endpoint (see execute()).
+        // FAIL-CLOSED: if NONE of the above resolves, registration is REJECTED
+        // rather than joining an arbitrary tenant.
         // Tracks whether the tenant was AUTO-BOUND from a VERIFIED email domain
-        // (V63/V64). Only that path triggers default-role-on-join — an explicit
-        // tenant context (invitation/header) or the default-tenant fallback do
-        // not auto-provision a member role.
+        // (V63/V64). Only that path triggers default-role-on-join; the
+        // default-tenant fallback does not auto-provision a member role.
         boolean[] autoBoundViaVerifiedDomain = {false};
-        Tenant defaultTenant;
-        java.util.UUID contextTenantId = com.fivucsas.identity.infrastructure.multitenancy.TenantContext.getCurrentTenant();
-        if (contextTenantId != null) {
-            defaultTenant = tenantRepository.findById(contextTenantId)
-                .orElseThrow(() -> new com.fivucsas.identity.domain.exception.TenantNotFoundException(contextTenantId.toString()));
-        } else {
-            defaultTenant = resolveTenantByEmailDomain(email.getDomain(), autoBoundViaVerifiedDomain)
-                .or(() -> tenantRepository.findBySlug(defaultTenantSlug))
-                .orElseThrow(() -> {
-                    log.warn("AUDIT: Registration refused — no tenant context, no email-domain match for '{}', "
-                            + "and no '{}' catch-all tenant. Self-registration will NOT join an arbitrary tenant.",
-                        email.getDomain(), defaultTenantSlug);
-                    return new com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException(
-                        email.getDomain());
-                });
-        }
+        Tenant targetTenant = resolveTenantByEmailDomain(email.getDomain(), autoBoundViaVerifiedDomain)
+            .or(() -> tenantRepository.findBySlug(defaultTenantSlug))
+            .orElseThrow(() -> {
+                log.warn("AUDIT: Registration refused — no email-domain match for '{}' "
+                        + "and no '{}' catch-all tenant. Self-registration will NOT join an arbitrary tenant.",
+                    email.getDomain(), defaultTenantSlug);
+                return new com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException(
+                    email.getDomain());
+            });
 
         // V62 — opt-in email-domain enforcement. When the resolved/targeted
         // tenant has enforce_domain_matching=true, the registrant's email
@@ -124,18 +139,18 @@ public class RegisterUserService implements RegisterUserUseCase {
         // Note: a domain belongs to at most ONE tenant (ux_tenant_email_domains_domain),
         // so we scope the membership check to the resolved tenant's id — a
         // domain owned by a DIFFERENT tenant must not satisfy this tenant's gate.
-        if (defaultTenant.isEnforceDomainMatching()) {
+        if (targetTenant.isEnforceDomainMatching()) {
             String emailDomain = email.getDomain();
             // Only VERIFIED domains (V63) satisfy the gate — a self-service tenant's
             // unverified claim must not let arbitrary registrants in.
             boolean domainAllowed = emailDomain != null
                 && tenantEmailDomainRepository.findByIdEmailDomainIgnoreCaseAndVerifiedTrue(emailDomain)
                     .map(TenantEmailDomain::getTenantId)
-                    .filter(ownerTenantId -> ownerTenantId.equals(defaultTenant.getId()))
+                    .filter(ownerTenantId -> ownerTenantId.equals(targetTenant.getId()))
                     .isPresent();
             if (!domainAllowed) {
                 log.warn("AUDIT: Registration refused — email domain '{}' not allowed for "
-                        + "tenant {} (enforce_domain_matching=true)", emailDomain, defaultTenant.getId());
+                        + "tenant {} (enforce_domain_matching=true)", emailDomain, targetTenant.getId());
                 throw new com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException(emailDomain);
             }
         }
@@ -149,11 +164,11 @@ public class RegisterUserService implements RegisterUserUseCase {
         // land on N == max_users will be caught by the next attempt (we
         // check >= so we never silently exceed by more than one within the
         // same transaction window).
-        long currentUserCount = userRepository.countByTenantId(defaultTenant.getId());
-        if (currentUserCount >= defaultTenant.getMaxUsers()) {
+        long currentUserCount = userRepository.countByTenantId(targetTenant.getId());
+        if (currentUserCount >= targetTenant.getMaxUsers()) {
             log.warn("AUDIT: Registration refused — tenant quota exceeded, tenantId={}, currentUsers={}, maxUsers={}",
-                defaultTenant.getId(), currentUserCount, defaultTenant.getMaxUsers());
-            throw new TenantUserQuotaExceededException(defaultTenant.getMaxUsers());
+                targetTenant.getId(), currentUserCount, targetTenant.getMaxUsers());
+            throw new TenantUserQuotaExceededException(targetTenant.getMaxUsers());
         }
 
         // Hash password (deferred until AFTER the quota gate so a flooded
@@ -167,7 +182,7 @@ public class RegisterUserService implements RegisterUserUseCase {
             .passwordHash(hashedPassword.getValue())
             .firstName(fullName.getFirstName())
             .lastName(fullName.getLastName())
-            .tenant(defaultTenant)
+            .tenant(targetTenant)
             .status(UserStatus.ACTIVE)
             .isBiometricEnrolled(false)
             .verificationCount(0)
@@ -189,10 +204,10 @@ public class RegisterUserService implements RegisterUserUseCase {
         // rolls back the registration (the adapter swallows + logs).
         if (autoBoundViaVerifiedDomain[0]) {
             String assignedRole = memberRoleAssignmentPort.assignDefaultMemberRole(
-                    newUserId, defaultTenant.getId());
+                    newUserId, targetTenant.getId());
             if (assignedRole != null) {
                 log.info("Assigned default member role '{}' to auto-joined user {} (tenant {})",
-                        assignedRole, newUserId, defaultTenant.getId());
+                        assignedRole, newUserId, targetTenant.getId());
             }
         }
 
