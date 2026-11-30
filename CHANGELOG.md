@@ -19,6 +19,38 @@
 - Tests: `TrustedProxyIpResolverTest`; all 14 `@WebMvcTest` slices mock the resolver
   bean that `RateLimitFilter`/`RateLimitInterceptor` now require.
 
+### 2026-11-30 - Per-factor login lockout (defect K3, security)
+
+- The 5-attempt lockout counter was account-wide and ANY successful factor reset it. A caller who
+  knows the password could loop "fail FACE 4x -> submit the password (counter reset) -> fail FACE
+  again" and never trip a lock, so FACE attempts were unbounded.
+- Strikes and locks are now kept per `(user_id, auth_method)` in the new `login_factor_attempts`
+  table (`V90`). `LoginAccountStateGuard.recordFailedAttempt/recordSuccess` take the
+  `AuthMethodType`; a factor success clears only that factor's counter, and every counter is
+  cleared only when the whole MFA flow completes (`recordFlowCompleted`, called by the single-step
+  login mint and `VerifyMfaStepService.completeMfa`).
+- FACE therefore locks on its own 5th failure; a password success no longer buys more FACE
+  attempts, and a locked FACE does not block TOTP/OTP/PASSWORD. The legacy account-level
+  `users.locked_until` check is retained for existing/administrative locks; it is no longer derived
+  from factor failures.
+- Concurrency (review F1/F2): the strike counter is mutated by single atomic SQL statements — one
+  `INSERT … ON CONFLICT (user_id, auth_method) DO UPDATE SET failed_attempts =
+  login_factor_attempts.failed_attempts + 1` that also sets `locked_until` when the incremented
+  count reaches the threshold. Parallel FACE failures therefore each count (previously a lost
+  update could make 20 parallel attempts count as one) and concurrent first failures can no longer
+  collide on the primary key (previously a 500). Resets and the expired-lock clear are plain
+  conditional `UPDATE`s and cannot overwrite a concurrently recorded strike.
+- Password reset (review F3): clears ONLY the PASSWORD factor's strikes, not every factor — a
+  mailbox-controlled reset is no proof of FACE, so it must not release an active FACE lock. The
+  clear joins the reset transaction and rolls back with it.
+- Tests: `LoginAccountStateGuardTest` (4 FACE failures + password success -> FACE counter stays 4;
+  5th FACE failure locks FACE only; password reset keeps an active FACE lock; expired-lock clear;
+  flow completion clears all), `LoginFactorAttemptRepositoryQueryTest` (pins the atomic upsert /
+  conditional-update SQL shape) and `ResetPasswordServiceTest` (reset calls `recordPasswordReset`,
+  never `recordFlowCompleted`). ArchUnit `UserDomainBoundaryTest` baseline refrozen after the
+  legitimate line drift (no new class gained a `entity.User` dependency; the old
+  `LoginAccountStateGuard` violations were removed).
+
 ### 2026-11-13 - Cross-tenant isolation of user-scoped enrollment endpoints (security)
 
 - A TENANT_ADMIN of tenant A could read `GET /api/v1/users/{id}/enrollments` of a tenant-B user

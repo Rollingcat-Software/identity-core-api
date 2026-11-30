@@ -343,7 +343,7 @@ class AuthenticateUserServiceTest {
             // (REQUIRES_NEW so it survives the caller's rollback). It returns true when
             // THIS failure triggered the lock — that is what makes execute() raise
             // AccountLockedException instead of InvalidCredentialsException.
-            when(loginAccountStateGuard.recordFailedAttempt(any(), any(), any())).thenReturn(true);
+            when(loginAccountStateGuard.recordFailedAttempt(any(), any(), any(), any())).thenReturn(true);
 
             // When/Then — must surface AccountLockedException, NOT InvalidCredentialsException
             assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
@@ -356,7 +356,7 @@ class AuthenticateUserServiceTest {
                 });
 
             // The guard (not execute()) persists the strike now.
-            verify(loginAccountStateGuard).recordFailedAttempt(any(), any(), any());
+            verify(loginAccountStateGuard).recordFailedAttempt(any(), any(), any(), any());
         }
 
         @Test
