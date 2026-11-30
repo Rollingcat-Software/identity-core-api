@@ -56,10 +56,15 @@ services:
       APP_SECURITY_JWT_ISSUER: ${APP_SECURITY_JWT_ISSUER:-}
       APP_SECURITY_JWT_AUDIENCE: ${APP_SECURITY_JWT_AUDIENCE:-}
       # K4 — peers allowed to supply X-Forwarded-For. Traefik reaches the API
-      # over the external `proxy` Docker network, whose subnet Docker allocates
-      # from 172.16.0.0/12; any other peer's XFF is ignored (per-IP rate-limit
-      # and audit IP). Narrow this if the infra stack pins a subnet.
-      APP_SECURITY_TRUSTED_PROXIES: ${APP_SECURITY_TRUSTED_PROXIES:-172.16.0.0/12,127.0.0.1/32,::1/128}
+      # over the external `proxy` Docker network, measured 2026-11-30 on the
+      # production host as 172.18.0.0/16 (Traefik 172.18.0.5). Only that
+      # network is trusted: other containers on `backend` (172.19.0.0/16) are
+      # not proxies, so their XFF is ignored. Traefik's entry points use
+      # forwardedHeaders.trustedIPs: [] and overwrite any client XFF with the
+      # TCP peer, so the right-most hop is the real client. If the proxy
+      # network is recreated with another subnet, update this value; a wrong
+      # value fails closed (every client shares Traefik's bucket).
+      APP_SECURITY_TRUSTED_PROXIES: ${APP_SECURITY_TRUSTED_PROXIES:-172.18.0.0/16,127.0.0.1/32,::1/128}
       # PR #57 — WebAuthn origin allowlist (replaces substring `contains()` trick).
       WEBAUTHN_ALLOWED_ORIGINS: ${WEBAUTHN_ALLOWED_ORIGINS:-https://app.fivucsas.com,https://verify.fivucsas.com,https://demo.fivucsas.com}
       # Emergency rebuild override — V24/V40/V41 checksum drift between prod
