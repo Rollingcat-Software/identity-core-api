@@ -14,6 +14,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -23,6 +24,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.verify;
 
@@ -30,6 +33,12 @@ import static org.mockito.Mockito.verify;
  * Defect K3 — the 5-attempt lockout must be per (user, AuthMethodType):
  * a password success must not reset FACE strikes, FACE must lock on its own
  * 5th failure, and every counter is cleared only when the whole flow completes.
+ *
+ * <p>Review F1/F2/F3 (2026-11-30): the guard now drives the repository through
+ * single-statement native writes ({@code incrementAndLock}, {@code resetFactor},
+ * {@code clearExpiredFactorLock}). This in-memory fake mirrors those atomic
+ * semantics; the actual SQL shape is pinned by
+ * {@code LoginFactorAttemptRepositoryQueryTest}.
  */
 @ExtendWith(MockitoExtension.class)
 class LoginAccountStateGuardTest {
@@ -42,20 +51,76 @@ class LoginAccountStateGuardTest {
     @Mock private AuditLogPort auditLogPort;
 
     private LoginAccountStateGuard guard;
-    private final Map<LoginFactorAttemptId, LoginFactorAttempt> store = new HashMap<>();
+    private final Map<LoginFactorAttemptId, Counters> store = new HashMap<>();
     private final UUID userId = UUID.randomUUID();
+
+    /** Mutable row state standing in for the database row. */
+    private static final class Counters {
+        private int failed;
+        private Instant lockedUntil;
+    }
 
     @BeforeEach
     void setUp() {
         guard = new LoginAccountStateGuard(userRepository, loginFactorAttemptRepository, auditLogPort);
-        lenient().when(loginFactorAttemptRepository.findById(any()))
-                .thenAnswer(inv -> Optional.ofNullable(store.get(inv.getArgument(0))));
-        lenient().when(loginFactorAttemptRepository.save(any(LoginFactorAttempt.class)))
+
+        // INSERT … ON CONFLICT DO UPDATE: one serialised +1, lock in the same step.
+        lenient().when(loginFactorAttemptRepository.incrementAndLock(
+                        any(), anyString(), anyInt(), any(Instant.class)))
                 .thenAnswer(inv -> {
-                    LoginFactorAttempt attempt = inv.getArgument(0);
-                    store.put(attempt.getId(), attempt);
-                    return attempt;
+                    LoginFactorAttemptId id = LoginFactorAttemptId.of(inv.getArgument(0), inv.getArgument(1));
+                    int maxAttempts = inv.getArgument(2);
+                    Instant lockUntil = inv.getArgument(3);
+                    Counters counters = store.computeIfAbsent(id, key -> new Counters());
+                    counters.failed++;
+                    if (counters.failed >= maxAttempts) {
+                        counters.lockedUntil = lockUntil;
+                    }
+                    return 1;
                 });
+
+        lenient().when(loginFactorAttemptRepository.findById(any())).thenAnswer(inv -> {
+            LoginFactorAttemptId id = inv.getArgument(0);
+            Counters counters = store.get(id);
+            if (counters == null) {
+                return Optional.empty();
+            }
+            return Optional.of(LoginFactorAttempt.builder()
+                    .id(id)
+                    .failedAttempts(counters.failed)
+                    .lockedUntil(counters.lockedUntil)
+                    .build());
+        });
+
+        // Plain conditional UPDATE: single statement, no stale read-modify-write.
+        lenient().when(loginFactorAttemptRepository.resetFactor(any(), anyString())).thenAnswer(inv -> {
+            Counters counters = store.get(
+                    LoginFactorAttemptId.of(inv.getArgument(0), inv.getArgument(1)));
+            if (counters == null) {
+                return 0;
+            }
+            counters.failed = 0;
+            counters.lockedUntil = null;
+            return 1;
+        });
+
+        lenient().when(loginFactorAttemptRepository.clearExpiredFactorLock(any(), anyString()))
+                .thenAnswer(inv -> {
+                    Counters counters = store.get(
+                            LoginFactorAttemptId.of(inv.getArgument(0), inv.getArgument(1)));
+                    if (counters == null || counters.lockedUntil == null
+                            || counters.lockedUntil.isAfter(Instant.now())) {
+                        return 0;
+                    }
+                    counters.failed = 0;
+                    counters.lockedUntil = null;
+                    return 1;
+                });
+
+        lenient().when(loginFactorAttemptRepository.deleteAllForUser(any())).thenAnswer(inv -> {
+            store.clear();
+            return 1;
+        });
     }
 
     @Test
@@ -103,7 +168,7 @@ class LoginAccountStateGuardTest {
     }
 
     @Test
-    @DisplayName("A successful factor resets only that factor's counter")
+    @DisplayName("A successful factor resets only that factor's counter via one conditional UPDATE")
     void factorSuccessResetsOnlyItsOwnCounter() {
         guard.recordFailedAttempt(userId, AuthMethodType.FACE, EMAIL, IP);
         guard.recordFailedAttempt(userId, AuthMethodType.FACE, EMAIL, IP);
@@ -111,10 +176,11 @@ class LoginAccountStateGuardTest {
 
         guard.recordSuccess(userId, AuthMethodType.FACE);
 
+        verify(loginFactorAttemptRepository).resetFactor(userId, AuthMethodType.FACE.name());
         assertThat(faceAttempt().getFailedAttempts()).isZero();
-        LoginFactorAttempt totp = store.get(LoginFactorAttemptId.of(userId, AuthMethodType.TOTP.name()));
+        Counters totp = store.get(LoginFactorAttemptId.of(userId, AuthMethodType.TOTP.name()));
         assertThat(totp).isNotNull();
-        assertThat(totp.getFailedAttempts()).isEqualTo(1);
+        assertThat(totp.failed).isEqualTo(1);
     }
 
     @Test
@@ -125,11 +191,61 @@ class LoginAccountStateGuardTest {
         guard.recordFlowCompleted(userId);
 
         verify(loginFactorAttemptRepository).deleteAllForUser(userId);
+        assertThat(store).isEmpty();
+    }
+
+    @Test
+    @DisplayName("F3: a password reset clears PASSWORD strikes only — an active FACE lock survives")
+    void passwordResetDoesNotClearFaceLock() {
+        for (int i = 0; i < LoginAccountStateGuard.MAX_FAILED_ATTEMPTS; i++) {
+            guard.recordFailedAttempt(userId, AuthMethodType.PASSWORD, EMAIL, IP);
+            guard.recordFailedAttempt(userId, AuthMethodType.FACE, EMAIL, IP);
+        }
+        assertThat(store.get(LoginFactorAttemptId.of(userId, AuthMethodType.PASSWORD.name())).lockedUntil)
+                .isNotNull();
+        assertThat(faceAttempt().isLocked()).isTrue();
+
+        guard.recordPasswordReset(userId);
+
+        verify(loginFactorAttemptRepository).resetFactor(userId, AuthMethodType.PASSWORD.name());
+        assertThat(store.get(LoginFactorAttemptId.of(userId, AuthMethodType.PASSWORD.name())).failed)
+                .as("PASSWORD strikes are cleared by a reset")
+                .isZero();
+        assertThat(faceAttempt().isLocked())
+                .as("a mailbox-controlled password reset must not release a FACE lock")
+                .isTrue();
+        assertThat(faceAttempt().getFailedAttempts()).isEqualTo(LoginAccountStateGuard.MAX_FAILED_ATTEMPTS);
+
+        assertThatThrownBy(() -> guard.enforceFactorAllowed(userId, AuthMethodType.FACE, EMAIL, IP))
+                .as("FACE is still locked after a password reset")
+                .isInstanceOf(AccountLockedException.class);
+        assertThatCode(() -> guard.enforceFactorAllowed(userId, AuthMethodType.PASSWORD, EMAIL, IP))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("An elapsed lock is cleared by a conditional UPDATE and the factor is usable again")
+    void expiredLockIsCleared() {
+        LoginFactorAttemptId faceId = LoginFactorAttemptId.of(userId, AuthMethodType.FACE.name());
+        Counters counters = new Counters();
+        counters.failed = LoginAccountStateGuard.MAX_FAILED_ATTEMPTS;
+        counters.lockedUntil = Instant.now().minusSeconds(1);
+        store.put(faceId, counters);
+
+        assertThatCode(() -> guard.enforceFactorAllowed(userId, AuthMethodType.FACE, EMAIL, IP))
+                .doesNotThrowAnyException();
+        verify(loginFactorAttemptRepository).clearExpiredFactorLock(userId, AuthMethodType.FACE.name());
+        assertThat(counters.lockedUntil).isNull();
+        assertThat(counters.failed).isZero();
     }
 
     private LoginFactorAttempt faceAttempt() {
-        LoginFactorAttempt attempt = store.get(LoginFactorAttemptId.of(userId, AuthMethodType.FACE.name()));
-        assertThat(attempt).as("FACE strike row must exist").isNotNull();
-        return attempt;
+        Counters counters = store.get(LoginFactorAttemptId.of(userId, AuthMethodType.FACE.name()));
+        assertThat(counters).as("FACE strike row must exist").isNotNull();
+        return LoginFactorAttempt.builder()
+                .id(LoginFactorAttemptId.of(userId, AuthMethodType.FACE.name()))
+                .failedAttempts(counters.failed)
+                .lockedUntil(counters.lockedUntil)
+                .build();
     }
 }

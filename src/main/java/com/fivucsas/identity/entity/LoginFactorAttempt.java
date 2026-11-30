@@ -78,28 +78,12 @@ public class LoginFactorAttempt implements Persistable<LoginFactorAttemptId> {
     @Builder.Default
     private Instant updatedAt = Instant.now();
 
-    public void incrementFailedAttempts() {
-        this.failedAttempts++;
-        this.updatedAt = Instant.now();
-    }
-
-    public void lock(Duration duration) {
-        this.lockedUntil = Instant.now().plus(duration);
-        this.updatedAt = Instant.now();
-    }
-
     public boolean isLocked() {
         return lockedUntil != null && Instant.now().isBefore(lockedUntil);
     }
 
     public boolean isExpiredLock() {
         return lockedUntil != null && !Instant.now().isBefore(lockedUntil);
-    }
-
-    public void reset() {
-        this.failedAttempts = 0;
-        this.lockedUntil = null;
-        this.updatedAt = Instant.now();
     }
 
     public long remainingLockSeconds() {
