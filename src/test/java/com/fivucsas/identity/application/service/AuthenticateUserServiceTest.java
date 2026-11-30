@@ -130,6 +130,9 @@ class AuthenticateUserServiceTest {
             .firstName("John")
             .lastName("Doe")
             .status(UserStatus.ACTIVE)
+            // Y1 — a real user always has a tenant; without one the (now
+            // fail-closed) flow lookup would NPE and refuse the login.
+            .tenant(Tenant.builder().id(UUID.randomUUID()).name("Acme").status(TenantStatus.ACTIVE).build())
             .isBiometricEnrolled(false)
             .verificationCount(0)
             .createdAt(Instant.now())
@@ -191,6 +194,8 @@ class AuthenticateUserServiceTest {
                 .address("123 Main St")
                 .idNumber("12345678901")
                 .status(UserStatus.ACTIVE)
+                // Y1 — real users always have a tenant (see setUp note).
+                .tenant(Tenant.builder().id(UUID.randomUUID()).name("Acme").status(TenantStatus.ACTIVE).build())
                 .isBiometricEnrolled(true)
                 .verificationCount(5)
                                   .enrolledAt(Instant.now().minus(Duration.ofDays(10)))                  .lastVerifiedAt(Instant.now().minus(Duration.ofDays(1)))
@@ -370,6 +375,8 @@ class AuthenticateUserServiceTest {
                 .firstName("John")
                 .lastName("Doe")
                 .status(UserStatus.ACTIVE)
+                // Y1 — real users always have a tenant (see setUp note).
+                .tenant(Tenant.builder().id(UUID.randomUUID()).name("Acme").status(TenantStatus.ACTIVE).build())
                 .isLocked(true)
                 .lockedUntil(Instant.now().minusSeconds(1))
                 .failedLoginAttempts(5)
@@ -1099,6 +1106,46 @@ class AuthenticateUserServiceTest {
             assertThat(response.getAccessToken()).isEqualTo("access-token");
             verify(passwordEncoder).matches("Password123!", VALID_BCRYPT_HASH);
             verify(mfaSessionRepository, never()).save(any());
+        }
+
+        @Test
+        @DisplayName("Y1: auth-flow lookup DataAccessException after the password check ⇒ 503, no token")
+        void authFlowLookupDatabaseErrorFailsClosed() {
+            UUID tenantId = UUID.randomUUID();
+            User user = tenantUser(tenantId);
+
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(true);
+            when(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    any(UUID.class), any(com.fivucsas.identity.domain.model.auth.OperationType.class)))
+                    .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("db down"));
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(com.fivucsas.identity.domain.exception.AuthFlowUnavailableException.class);
+
+            // A two-step MFA tenant must NEVER be downgraded to one factor by a
+            // transient DB error: no token, no refresh token.
+            verify(tokenGenerator, never()).generateAccessToken(any(), any());
+            verify(refreshTokenService, never()).createRefreshToken(any(), any(), any());
+        }
+
+        @Test
+        @DisplayName("Y1: unknown auth-flow evaluation failure ⇒ fail closed with InvalidCredentials, no token")
+        void authFlowUnknownFailureFailsClosedWithoutToken() {
+            UUID tenantId = UUID.randomUUID();
+            User user = tenantUser(tenantId);
+
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(true);
+            when(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    any(UUID.class), any(com.fivucsas.identity.domain.model.auth.OperationType.class)))
+                    .thenThrow(new IllegalStateException("unexpected"));
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(InvalidCredentialsException.class);
+
+            verify(tokenGenerator, never()).generateAccessToken(any(), any());
+            verify(refreshTokenService, never()).createRefreshToken(any(), any(), any());
         }
     }
 }

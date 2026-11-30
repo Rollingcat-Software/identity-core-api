@@ -384,8 +384,24 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
             auditLogPort.logAuthenticationFailed(command.getEmail(), command.getIpAddress(),
                     "needs_enrollment:" + e.getMethod());
             throw e;
+        } catch (org.springframework.dao.DataAccessException e) {
+            // Y1 — the flow lookup after the password check failed at the
+            // persistence layer. Do NOT fall through to the single-factor mint:
+            // a two-step MFA tenant would otherwise be downgraded to one factor
+            // by a transient DB error. Fail closed with a retryable 503.
+            log.error("AUDIT: Login aborted — auth-flow lookup failed for user {}: {}",
+                    user.getId(), e.getMessage(), e);
+            auditLogPort.logAuthenticationFailed(command.getEmail(), command.getIpAddress(),
+                    "auth_flow_unavailable");
+            throw new com.fivucsas.identity.domain.exception.AuthFlowUnavailableException(e);
         } catch (Exception e) {
-            log.warn("Failed to check tenant auth flow for user {}: {}", user.getId(), e.getMessage(), e);
+            // Y1 — unknown evaluation failure: fail closed with NO token. An
+            // internal error must never be treated as "no MFA configured".
+            log.error("AUDIT: Login aborted — unexpected auth-flow evaluation failure for user {}: {}",
+                    user.getId(), e.getMessage(), e);
+            auditLogPort.logAuthenticationFailed(command.getEmail(), command.getIpAddress(),
+                    "auth_flow_evaluation_failed");
+            throw new InvalidCredentialsException();
         }
 
         // SECURITY (2026-06-01) — fail-closed defense-in-depth against a zero-factor
