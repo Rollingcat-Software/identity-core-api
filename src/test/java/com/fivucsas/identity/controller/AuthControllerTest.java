@@ -35,6 +35,7 @@ import com.fivucsas.identity.repository.MfaSessionRepository;
 import com.fivucsas.identity.repository.UserEnrollmentRepository;
 import com.fivucsas.identity.security.JwtAuthenticationFilter;
 import com.fivucsas.identity.security.RateLimitService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import com.fivucsas.identity.service.RefreshTokenService;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -118,6 +119,10 @@ class AuthControllerTest {
 
     @MockBean
     private RateLimitService rateLimitService;
+
+    // Slice-level proxy trust boundary used by RateLimitFilter / RateLimitInterceptor.
+    @MockBean
+    private TrustedProxyIpResolver trustedProxyIpResolver;
 
     @MockBean
     private TenantRepository tenantRepository;

@@ -31,6 +31,7 @@ import com.fivucsas.identity.repository.MfaSessionRepository;
 import com.fivucsas.identity.repository.UserEnrollmentRepository;
 import com.fivucsas.identity.security.JwtAuthenticationFilter;
 import com.fivucsas.identity.security.RateLimitService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import com.fivucsas.identity.security.TotpSecretCipher;
 import com.fivucsas.identity.service.RefreshTokenService;
 import org.junit.jupiter.api.BeforeEach;
@@ -108,6 +109,8 @@ class AuthControllerPuzzleSessionProxyTest {
     @MockBean private JwtAuthenticationFilter jwtAuthenticationFilter;
     @MockBean private UserDetailsService userDetailsService;
     @MockBean private RateLimitService rateLimitService;
+    // Slice-level proxy trust boundary used by RateLimitFilter / RateLimitInterceptor.
+    @MockBean private TrustedProxyIpResolver trustedProxyIpResolver;
 
     @MockBean private TenantRepository tenantRepository;
     @MockBean private UserRepository userRepository;

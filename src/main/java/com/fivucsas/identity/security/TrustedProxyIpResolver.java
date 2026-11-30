@@ -10,6 +10,8 @@ import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Single source of truth for "who is the client?" used by every per-IP
@@ -49,7 +51,13 @@ public class TrustedProxyIpResolver {
     private static final int MAX_FORWARDED_HOPS = 32;
     private static final int MAX_TOKEN_LENGTH = 64;
 
+    /** At most one "untrusted peer sent XFF" WARN per peer per interval. */
+    private static final long UNTRUSTED_XFF_WARN_INTERVAL_MS = TimeUnit.HOURS.toMillis(1);
+    /** Bound on the WARN de-duplication map: unique peers are attacker-chosen. */
+    private static final int MAX_UNTRUSTED_XFF_WARN_ENTRIES = 1024;
+
     private final List<Subnet> trustedProxies;
+    private final ConcurrentHashMap<String, Long> untrustedXffWarnedAt = new ConcurrentHashMap<>();
 
     public TrustedProxyIpResolver(
             @Value("${app.security.trusted-proxies:127.0.0.1/32,::1/128}") String trustedProxies) {
@@ -77,6 +85,9 @@ public class TrustedProxyIpResolver {
         }
         if (!isTrusted(peer)) {
             // Direct (or non-proxy) connection — the header is client-controlled noise.
+            if (forwardedFor != null && !forwardedFor.isBlank()) {
+                warnUntrustedForwardedFor(peer, forwardedFor);
+            }
             return peer;
         }
         if (forwardedFor == null || forwardedFor.isBlank()) {
@@ -97,6 +108,42 @@ public class TrustedProxyIpResolver {
             }
         }
         return fallback;
+    }
+
+    /**
+     * WARN once per peer per hour when a non-proxy sends XFF. It is either a
+     * misconfigured proxy (fix the trusted-proxies list) or an attacker trying
+     * to pick its own rate-limit bucket; both deserve an operator signal, but
+     * a per-request log line would let the attacker flood the log. The header
+     * CONTENT is never logged (attacker-controlled, log-injection risk).
+     */
+    private void warnUntrustedForwardedFor(String peer, String forwardedFor) {
+        long now = System.currentTimeMillis();
+        if (untrustedXffWarnedAt.size() >= MAX_UNTRUSTED_XFF_WARN_ENTRIES) {
+            // Drop the whole de-dup state rather than grow; worst case a peer
+            // is re-warned early, which is harmless.
+            untrustedXffWarnedAt.clear();
+        }
+        Long previous = untrustedXffWarnedAt.putIfAbsent(peer, now);
+        if (previous != null
+                && (now - previous < UNTRUSTED_XFF_WARN_INTERVAL_MS
+                    || !untrustedXffWarnedAt.replace(peer, previous, now))) {
+            return;
+        }
+        log.warn("Ignoring X-Forwarded-For from untrusted peer {} ({} advertised hop(s)); "
+                        + "the peer address is used as the rate-limit/audit key. Add the peer's "
+                        + "network to app.security.trusted-proxies if it really is a proxy.",
+                peer, countForwardedHops(forwardedFor));
+    }
+
+    private static int countForwardedHops(String forwardedFor) {
+        int hops = 1;
+        for (int i = 0; i < forwardedFor.length() && hops < MAX_FORWARDED_HOPS; i++) {
+            if (forwardedFor.charAt(i) == ',') {
+                hops++;
+            }
+        }
+        return hops;
     }
 
     private boolean isTrusted(String ip) {

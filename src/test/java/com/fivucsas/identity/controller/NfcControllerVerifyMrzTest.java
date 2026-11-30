@@ -8,6 +8,7 @@ import com.fivucsas.identity.domain.repository.TenantRepository;
 import com.fivucsas.identity.infrastructure.adapter.BiometricProcessorClient;
 import com.fivucsas.identity.repository.UserRepository;
 import com.fivucsas.identity.security.JwtAuthenticationFilter;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import com.fivucsas.identity.security.RateLimitService;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -81,6 +82,8 @@ class NfcControllerVerifyMrzTest {
     @MockBean private JwtAuthenticationFilter jwtAuthenticationFilter;
     @MockBean private UserDetailsService userDetailsService;
     @MockBean private RateLimitService rateLimitService;
+    // Slice-level proxy trust boundary used by RateLimitFilter / RateLimitInterceptor.
+    @MockBean private TrustedProxyIpResolver trustedProxyIpResolver;
     @MockBean private PasswordEncoder passwordEncoder;
     @MockBean private CachePort cachePort;
     @MockBean private RedisConnectionFactory redisConnectionFactory;
