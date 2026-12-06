@@ -33,10 +33,12 @@ import com.fivucsas.identity.security.JwtAuthenticationFilter;
 import com.fivucsas.identity.security.RateLimitService;
 import com.fivucsas.identity.security.TotpSecretCipher;
 import com.fivucsas.identity.service.RefreshTokenService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.context.annotation.Import;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
@@ -86,6 +88,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
                 org.springframework.boot.autoconfigure.security.servlet.SecurityFilterAutoConfiguration.class
         })
 @ActiveProfiles("test")
+@Import(TrustedProxyIpResolver.class)
 @AutoConfigureMockMvc(addFilters = false)
 @DisplayName("AuthController — PUZZLE session proxy (CREATE owner-binds to the server MFA session)")
 class AuthControllerPuzzleSessionProxyTest {
@@ -433,10 +436,27 @@ class AuthControllerPuzzleSessionProxyTest {
     }
 
     @Test
-    @DisplayName("CREATE forwards alsoMatchFaceIdentity as require_identity_binding (false when absent)")
+    @DisplayName("CREATE forwards alsoMatchFaceIdentity as require_identity_binding (TRUE when absent: fail-closed default)")
     void create_forwardsBindingFlag() throws Exception {
         liveSessionRegistered();
         stubPuzzleStepConfig();
+        stubBioCreate(Map.of("session_id", BIO_SESSION_ID, "challenges", List.of()));
+        postCreate().andExpect(status().isOk());
+        verify(biometricService).createPuzzleSession(any(), any(), any(), anyInt(), any(), eq(true));
+    }
+
+    @Test
+    @DisplayName("CREATE forwards an explicit alsoMatchFaceIdentity=false as require_identity_binding=false")
+    void create_forwardsExplicitBindingOff() throws Exception {
+        liveSessionRegistered();
+        AuthFlowStep step = mock(AuthFlowStep.class);
+        lenient().when(step.getStepOrder()).thenReturn(1);
+        lenient().when(step.getConfig()).thenReturn(
+                "{\"puzzleConfig\":{\"count\":2,\"allowedChallengeTypes\":[\"blink\",\"smile\"],"
+                        + "\"alsoMatchFaceIdentity\":false}}");
+        AuthFlow flow = mock(AuthFlow.class);
+        lenient().when(flow.getSteps()).thenReturn(List.of(step));
+        lenient().when(authFlowRepository.findById(FLOW_ID)).thenReturn(Optional.of(flow));
         stubBioCreate(Map.of("session_id", BIO_SESSION_ID, "challenges", List.of()));
         postCreate().andExpect(status().isOk());
         verify(biometricService).createPuzzleSession(any(), any(), any(), anyInt(), any(), eq(false));

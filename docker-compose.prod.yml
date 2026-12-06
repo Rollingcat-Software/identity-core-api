@@ -55,6 +55,16 @@ services:
       APP_SECURITY_JWT_ALLOW_HS512: ${APP_SECURITY_JWT_ALLOW_HS512:-true}
       APP_SECURITY_JWT_ISSUER: ${APP_SECURITY_JWT_ISSUER:-}
       APP_SECURITY_JWT_AUDIENCE: ${APP_SECURITY_JWT_AUDIENCE:-}
+      # K4 — peers allowed to supply X-Forwarded-For. Traefik reaches the API
+      # over the external `proxy` Docker network, measured 2026-11-30 on the
+      # production host as 172.18.0.0/16 (Traefik 172.18.0.5). Only that
+      # network is trusted: other containers on `backend` (172.19.0.0/16) are
+      # not proxies, so their XFF is ignored. Traefik's entry points use
+      # forwardedHeaders.trustedIPs: [] and overwrite any client XFF with the
+      # TCP peer, so the right-most hop is the real client. If the proxy
+      # network is recreated with another subnet, update this value; a wrong
+      # value fails closed (every client shares Traefik's bucket).
+      APP_SECURITY_TRUSTED_PROXIES: ${APP_SECURITY_TRUSTED_PROXIES:-172.18.0.0/16,127.0.0.1/32,::1/128}
       # PR #57 — WebAuthn origin allowlist (replaces substring `contains()` trick).
       WEBAUTHN_ALLOWED_ORIGINS: ${WEBAUTHN_ALLOWED_ORIGINS:-https://app.fivucsas.com,https://verify.fivucsas.com,https://demo.fivucsas.com}
       # Emergency rebuild override — V24/V40/V41 checksum drift between prod
@@ -69,6 +79,15 @@ services:
       # deleting a user removes their face/voice templates in biometric-processor.
       # false = pause draining only (rows stay queued). Independent of the purge flag.
       APP_BIOMETRIC_DELETION_OUTBOX_ENABLED: ${APP_BIOMETRIC_DELETION_OUTBOX_ENABLED:-true}
+      APP_DEVBENCH_ENABLED: ${APP_DEVBENCH_ENABLED:-true}
+      APP_DEVBENCH_DAILY_CAP: ${APP_DEVBENCH_DAILY_CAP:-5000}
+      # Catch-all tenant for uninvited self-registration whose email domain matches
+      # no tenant (K5 / #297). Production has NO "default" tenant — the existing
+      # `fivucsas` tenant is the catch-all (verified to exist, ACTIVE). MUST be
+      # listed here: the explicit environment: block (not env_file:) is what reaches
+      # the container. The app logs a WARN at startup when this slug does not exist,
+      # and refuses such registrations (422) rather than joining an arbitrary tenant.
+      APP_DEFAULT_TENANT_SLUG: ${APP_DEFAULT_TENANT_SLUG:-fivucsas}
       # Config-driven login engine kill-switch (task #16, ships DARK 2026-05-30).
       # Default OFF = byte-identical legacy password-first login. Reversible via
       # .env.prod + `up -d` recreate (no image rebuild). Roll out dark → staging

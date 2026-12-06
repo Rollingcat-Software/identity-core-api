@@ -5,7 +5,11 @@ import com.fivucsas.identity.application.service.transaction.DeferredEffects;
 import com.fivucsas.identity.application.service.transaction.TransactionRunner;
 import com.fivucsas.identity.domain.exception.AccountLockedException;
 import com.fivucsas.identity.domain.exception.AccountNotActiveException;
+import com.fivucsas.identity.domain.model.auth.AuthMethodType;
+import com.fivucsas.identity.entity.LoginFactorAttempt;
+import com.fivucsas.identity.entity.LoginFactorAttemptId;
 import com.fivucsas.identity.entity.User;
+import com.fivucsas.identity.repository.LoginFactorAttemptRepository;
 import com.fivucsas.identity.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -38,6 +42,29 @@ import java.util.UUID;
  * This guard fixes both: the mutating operations run in their OWN committed
  * transaction ({@link Propagation#REQUIRES_NEW}) so they survive the caller's
  * rollback-on-throw, and every login entry point calls the same gate.
+ *
+ * <p><b>SECURITY (defect K3, 2026-11-30).</b> The strike counter used to be a
+ * single account-wide number that ANY successful factor reset. A caller who
+ * knows the password could then loop "fail FACE 4x → submit password (counter
+ * reset) → fail FACE again" with no bound. Strikes and locks are now kept per
+ * {@code (user, AuthMethodType)} in {@code login_factor_attempts}:
+ * <ul>
+ *   <li>a factor's strikes are cleared only when THAT factor succeeds;</li>
+ *   <li>all strikes are cleared only when the whole MFA flow completes
+ *       ({@link #recordFlowCompleted(UUID)});</li>
+ *   <li>FACE therefore locks on its own 5th failure and a password success no
+ *       longer buys more FACE attempts.</li>
+ * </ul>
+ * The legacy account-level {@code users.locked_until} check is retained (an
+ * administrative or pre-K3 lock still applies); it is no longer derived from
+ * factor failures.
+ *
+ * <p><b>CONCURRENCY (review F1/F2, 2026-11-30).</b> All counter mutations are
+ * single atomic SQL statements in {@link LoginFactorAttemptRepository}
+ * ({@code INSERT … ON CONFLICT DO UPDATE}, plain conditional {@code UPDATE}).
+ * The guard never does a JPA read-modify-write, so parallel failures each
+ * count, concurrent first failures cannot collide on the primary key, and a
+ * reset cannot overwrite a strike recorded by a concurrent request.
  */
 @Component
 @RequiredArgsConstructor
@@ -49,6 +76,7 @@ public class LoginAccountStateGuard {
     public static final Duration LOCKOUT_DURATION = Duration.ofMinutes(15);
 
     private final UserRepository userRepository;
+    private final LoginFactorAttemptRepository loginFactorAttemptRepository;
     private final AuditLogPort auditLogPort;
     private final TransactionRunner transactionRunner;
 
@@ -92,54 +120,128 @@ public class LoginAccountStateGuard {
     }
 
     /**
-     * Records a failed factor on the per-account strike counter and locks the
-     * account at the threshold. Runs in its OWN committed transaction so the
+     * Rejects the attempt when THIS factor is currently locked (defect K3), reading
+     * inside the caller's transaction.
+     *
+     * <p>Its writes go to {@code effects} and run after the caller's transaction has
+     * ended (identity-core-api #285): the failure audit row ({@code afterCompletion},
+     * so it survives the rollback the exception causes) and the clearing of an
+     * expired lock (its own transaction). Written inline, each needed a second
+     * pooled connection while the caller still held one.</p>
+     *
+     * @throws AccountLockedException (HTTP 423) while the factor lock is active
+     */
+    public void enforceFactorAllowed(UUID userId, AuthMethodType method, String email, String ipAddress,
+                                     DeferredEffects effects) {
+        LoginFactorAttempt attempt = loginFactorAttemptRepository
+                .findById(LoginFactorAttemptId.of(userId, method.name()))
+                .orElse(null);
+        if (attempt == null || attempt.getLockedUntil() == null) {
+            return;
+        }
+        if (attempt.isExpiredLock()) {
+            effects.afterCompletion(() -> clearExpiredFactorLock(userId, method));
+            return;
+        }
+        long remaining = attempt.remainingLockSeconds();
+        log.warn("AUDIT: Login failed: email={}, reason: factor_locked ({}), ip={}", email, method, ipAddress);
+        effects.afterCompletion(() -> auditLogPort.logAuthenticationFailed(email, ipAddress,
+                "Auth method " + method + " locked"));
+        throw new AccountLockedException(remaining);
+    }
+
+    /**
+     * Records a failed attempt on the per-(user, factor) strike counter and locks
+     * THAT factor at the threshold. Runs in its OWN committed transaction so the
      * increment/lock survives the caller throwing {@code InvalidCredentialsException}
      * (which rolls the caller's transaction back). Path-independent: every failed
      * factor on every login path calls this.
      *
-     * @return true if THIS failure triggered the lockout
+     * <p>The audit row is written after the strike transaction has ended (#285):
+     * written inside it, its {@code REQUIRES_NEW} transaction needed a second pooled
+     * connection while this one was still held.</p>
+     *
+     * @return true if THIS failure triggered the factor lockout
      */
-    public boolean recordFailedAttempt(UUID userId, String email, String ipAddress) {
-        // The audit row is written after the strike transaction has ended (#285):
-        // written inside it, its REQUIRES_NEW transaction needed a second pooled
-        // connection while this one was still held.
+    public boolean recordFailedAttempt(UUID userId, AuthMethodType method, String email, String ipAddress) {
         return transactionRunner.inNewTransaction(effects -> {
-            User user = userRepository.findById(userId).orElse(null);
-            if (user == null) {
-                return false;
-            }
-            user.incrementFailedLoginAttempts();
-            boolean justLocked = false;
+            LoginFactorAttemptId id = LoginFactorAttemptId.of(userId, method.name());
+
+            // ONE atomic statement: increment + lock. The row stays locked by this
+            // statement until this transaction commits, so the read below is the
+            // serialised value: no lost update (F1), and two concurrent first
+            // failures cannot collide on the PK (F2).
+            loginFactorAttemptRepository.incrementAndLock(
+                    userId, method.name(), MAX_FAILED_ATTEMPTS, Instant.now().plus(LOCKOUT_DURATION));
+
+            LoginFactorAttempt attempt = loginFactorAttemptRepository.findById(id).orElse(null);
+            int failedAttempts = attempt == null ? 1 : attempt.getFailedAttempts();
+            boolean justLocked = attempt != null && failedAttempts >= MAX_FAILED_ATTEMPTS;
             String reason;
-            if (user.getFailedLoginAttempts() >= MAX_FAILED_ATTEMPTS) {
-                user.lockAccount(LOCKOUT_DURATION);
-                justLocked = true;
-                log.warn("AUDIT: Account locked: email={}, failedAttempts={}, ip={}", email, MAX_FAILED_ATTEMPTS, ipAddress);
-                reason = "Account locked after " + MAX_FAILED_ATTEMPTS + " failed attempts";
+            if (justLocked) {
+                log.warn("AUDIT: Auth factor locked: email={}, method={}, failedAttempts={}, ip={}",
+                        email, method, failedAttempts, ipAddress);
+                reason = "Auth method " + method + " locked after " + MAX_FAILED_ATTEMPTS + " failed attempts";
             } else {
-                reason = "Invalid credential (attempt " + user.getFailedLoginAttempts() + "/" + MAX_FAILED_ATTEMPTS + ")";
+                reason = "Invalid credential (method " + method + ", attempt "
+                        + failedAttempts + "/" + MAX_FAILED_ATTEMPTS + ")";
             }
             effects.afterCompletion(() -> auditLogPort.logAuthenticationFailed(email, ipAddress, reason));
-            userRepository.save(user);
             return justLocked;
         });
     }
 
-    /** Resets the strike counter after a successful factor (own committed tx). */
+    /**
+     * Clears the strikes for the ONE factor that just succeeded (own committed
+     * tx). Other factors' counters are untouched; that is the K3 fix.
+     */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public void recordSuccess(UUID userId) {
-        User user = userRepository.findById(userId).orElse(null);
-        if (user != null && user.getFailedLoginAttempts() > 0) {
-            user.resetFailedLoginAttempts();
-            userRepository.save(user);
-        }
+    public void recordSuccess(UUID userId, AuthMethodType method) {
+        // Plain conditional UPDATE: cannot overwrite a strike recorded by a
+        // concurrent failure the way a stale JPA merge would (F2).
+        loginFactorAttemptRepository.resetFactor(userId, method.name());
     }
 
     /**
-     * Clears an expired lock in its own committed transaction. Runs through the
-     * {@link TransactionRunner}, not a {@code @Transactional} proxy, because
-     * {@link #enforceLoginAllowed} calls it on this instance.
+     * Clears ONLY the PASSWORD factor's strikes/lock after a successful
+     * self-service password reset (review F3).
+     *
+     * <p>A mailbox-controlled password reset is no proof of any biometric or
+     * possession factor, so it must NOT release an active FACE (or other
+     * non-password) lock; otherwise a reset would hand out a fresh 5-attempt
+     * FACE loop. Locks auto-expire after {@link #LOCKOUT_DURATION} anyway, so
+     * clearing only PASSWORD costs the legitimate user nothing.
+     *
+     * <p>Deliberately NOT {@code REQUIRES_NEW}: it joins the caller's reset
+     * transaction, so the clear rolls back together with a failed reset.
+     */
+    public void recordPasswordReset(UUID userId) {
+        loginFactorAttemptRepository.resetFactor(userId, AuthMethodType.PASSWORD.name());
+    }
+
+    /**
+     * Clears EVERY factor's strikes; called only when the whole MFA flow has
+     * completed (a minted session), never on an intermediate successful factor.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void recordFlowCompleted(UUID userId) {
+        loginFactorAttemptRepository.deleteAllForUser(userId);
+    }
+
+    /**
+     * Clears an elapsed per-factor lock in its own committed transaction. Conditional
+     * on the database clock, so a lock re-armed concurrently is not dropped.
+     */
+    private void clearExpiredFactorLock(UUID userId, AuthMethodType method) {
+        transactionRunner.inNewTransaction(effects ->
+                loginFactorAttemptRepository.clearExpiredFactorLock(userId, method.name()));
+        log.info("Auth factor auto-unlocked after lockout period: userId={}, method={}", userId, method);
+    }
+
+    /**
+     * Clears an expired legacy account-level lock in its own committed transaction.
+     * Runs through the {@link TransactionRunner}, not a {@code @Transactional}
+     * proxy, because {@link #enforceLoginAllowed} calls it on this instance.
      */
     public void clearLock(UUID userId) {
         transactionRunner.inNewTransaction(effects -> {

@@ -885,7 +885,7 @@ class VerifyMfaStepServiceTest {
             assertThat(session.getCompletedMethods()).containsExactly("PASSWORD");
             assertThat(session.getExpiresAt()).isEqualTo(expiryBefore);
             assertThat(session.isCompleted()).isFalse();
-            verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any());
+            verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any(), any());
             verify(auditLogPort, never()).logMfaStepFailed(any(), any(), any(), any(), any());
             verify(mfaSessionRepository, never()).save(any());
             verify(bio, never()).verifyEmbedding(any(), any(), any());
@@ -902,7 +902,7 @@ class VerifyMfaStepServiceTest {
             ArgumentCaptor<List<String>> amr = ArgumentCaptor.forClass(List.class);
             verify(tokenGenerator).generateAccessToken(anyString(), amr.capture());
             assertThat(amr.getValue()).containsExactly("pwd", "face");
-            verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any());
+            verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any(), any());
             verify(auditLogPort).logSecurityEvent(eq(userId.toString()), eq("FACE_IMAGE_REQUIRED"), any(), anyString());
         }
 
@@ -1065,7 +1065,7 @@ class VerifyMfaStepServiceTest {
 
             assertThat(second.body()).containsEntry("status", "FAILED");
             assertThat(session.getCompletedMethods()).containsExactly("PASSWORD");
-            verify(loginAccountStateGuard, times(1)).recordFailedAttempt(eq(userId), any(), eq(CLIENT_IP));
+            verify(loginAccountStateGuard, times(1)).recordFailedAttempt(eq(userId), any(), any(), eq(CLIENT_IP));
         }
     }
 
@@ -1100,7 +1100,9 @@ class VerifyMfaStepServiceTest {
             lenient().when(refresh.getToken()).thenReturn("refresh-tok");
             lenient().when(refreshTokenService.createRefreshToken(any(), any(), any())).thenReturn(refresh);
             lenient().doAnswer(inv -> recordNull("recordSuccess"))
-                    .when(loginAccountStateGuard).recordSuccess(any());
+                    .when(loginAccountStateGuard).recordSuccess(any(), any());
+            lenient().doAnswer(inv -> recordNull("recordFlowCompleted"))
+                    .when(loginAccountStateGuard).recordFlowCompleted(any());
             lenient().doAnswer(inv -> recordNull("logMfaComplete"))
                     .when(auditLogPort).logMfaComplete(any(), any(), any(), any());
             lenient().doAnswer(inv -> recordNull("recordLoginDevice"))
@@ -1134,8 +1136,8 @@ class VerifyMfaStepServiceTest {
             VerifyMfaStepResponse result = service.execute(req("FACE", Map.of("image", "base64data")));
 
             assertThat(result.body()).containsEntry("status", "AUTHENTICATED");
-            assertThat(calls).containsExactly("verify:0", "recordSuccess:0", "logMfaComplete:0",
-                    "recordLoginDevice:0");
+            assertThat(calls).containsExactly("verify:0", "recordSuccess:0", "recordFlowCompleted:0",
+                    "logMfaComplete:0", "recordLoginDevice:0");
             // Gate transaction, then the transaction that applies the verified result.
             assertThat(transactionManager.events()).containsExactly("begin", "commit", "begin", "commit");
             assertThat(session.isCompleted()).isTrue();
@@ -1173,7 +1175,8 @@ class VerifyMfaStepServiceTest {
             when(faceHandler.verify(any(), eq(user), any())).thenReturn(MfaStepResult.fail());
             doAnswer(inv -> recordNull("logMfaStepFailed"))
                     .when(auditLogPort).logMfaStepFailed(any(), any(), any(), any(), any());
-            when(loginAccountStateGuard.recordFailedAttempt(eq(userId), any(), eq(CLIENT_IP))).thenAnswer(inv -> {
+            when(loginAccountStateGuard.recordFailedAttempt(eq(userId), eq(AuthMethodType.FACE), any(), eq(CLIENT_IP)))
+                    .thenAnswer(inv -> {
                 record("recordFailedAttempt");
                 return false;
             });
@@ -1221,7 +1224,7 @@ class VerifyMfaStepServiceTest {
             assertThat(result.body()).containsEntry("error", "STEP_ALREADY_PROCESSED");
             assertThat(advancedMeanwhile.getCurrentStep()).isEqualTo(3);
             verify(mfaSessionRepository, never()).save(any());
-            verify(loginAccountStateGuard, never()).recordSuccess(any());
+            verify(loginAccountStateGuard, never()).recordSuccess(any(), any());
             verify(faceHandler, times(1)).verify(any(), any(), any());
         }
     }
