@@ -116,20 +116,25 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
             throw recordRejectedPassword(rejected.userId, command);
         }
 
+        UUID userId = firstFactor.user().getId();
         Optional<Map<AuthMethodType, Boolean>> enrollmentHealth = firstFactor.hasLoginFlow()
-                ? probeEnrollmentHealth(firstFactor.user().getId())
+                ? probeEnrollmentHealth(userId)
                 : Optional.empty();
 
         AuthenticationResponse response = transactionRunner.inTransaction(
                 effects -> completeLogin(command, firstFactor, enrollmentHealth, effects));
 
         if (!response.isMfaRequired()) {
+            // SECURITY (defect K3): the whole flow completed with no remaining step
+            // (the tokens were minted and their transaction committed), so every
+            // factor's strikes are cleared here, and only here, on its own connection.
+            loginAccountStateGuard.recordFlowCompleted(userId);
             // #15: single-factor login completed: UPSERT a UserDevice row so the
             // user surfaces in the dashboard Devices view. Best-effort (the impl
             // swallows all errors) so device tracking can never fail the login. Runs
             // after the completion transaction so its own REQUIRES_NEW transaction is
             // the only connection this thread holds.
-            manageDeviceUseCase.recordLoginDevice(firstFactor.user().getId(), command.getUserAgent());
+            manageDeviceUseCase.recordLoginDevice(userId, command.getUserAgent());
         }
         return response;
     }
@@ -157,8 +162,10 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         // SECURITY (2026-06-01): the failed attempt is recorded in its OWN committed
         // transaction (LoginAccountStateGuard) so the strike counter / lock SURVIVES
         // the failed login (6 wrong passwords used to leave failed_login_attempts=0).
+        // SECURITY (defect K3): the strike is recorded on the PASSWORD factor only,
+        // so it can never reset another factor's counter.
         boolean justLocked = loginAccountStateGuard.recordFailedAttempt(
-                userId, command.getEmail(), command.getIpAddress());
+                userId, AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress());
         log.warn("AUDIT: Login failed: email={}, reason: invalid_password, ip={}",
                 command.getEmail(), command.getIpAddress());
         // P0-#5: when this attempt triggered the lockout, surface AccountLocked
@@ -288,19 +295,33 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
             }
         }
 
-        if (layer1IsPassword && !passwordEncoder.matches(command.getPassword(), user.getPasswordHash())) {
-            throw new PasswordRejected(user.getId());
+        // SECURITY (defect K3): the PASSWORD factor has its own lock. Reject here
+        // when it is locked: a FACE lock must NOT block the password, and a
+        // password success must not clear FACE strikes (see recordSuccess below).
+        // Read inside this transaction; its writes run after it ends (#285).
+        UUID resolvedUserId = user.getId();
+        if (layer1IsPassword) {
+            loginAccountStateGuard.enforceFactorAllowed(
+                    resolvedUserId, AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress(), effects);
         }
 
-        // Verified password: reset failed attempts and record login metadata. This
-        // transaction commits before the completion step (#285), so both survive a
-        // later completion failure (for example NEEDS_ENROLLMENT): the password was
-        // verified either way. An identifier-first Layer-1 has verified NO factor
-        // here, so it must not touch the strike counter (resetting it would let a
-        // bare /auth/login undo the strikes of failed /auth/mfa/step guesses); its
-        // login is recorded in the completion transaction with the MFA session, and
-        // the strikes are reset by the first verified factor (LoginAccountStateGuard).
+        if (layer1IsPassword && !passwordEncoder.matches(command.getPassword(), user.getPasswordHash())) {
+            throw new PasswordRejected(resolvedUserId);
+        }
+
+        // Verified password: record login metadata and clear the PASSWORD factor's
+        // strikes. This transaction commits before the completion step (#285), so
+        // both survive a later completion failure (for example NEEDS_ENROLLMENT): the
+        // password was verified either way. SECURITY (defect K3): a successful factor
+        // clears only ITS OWN strikes, so PASSWORD succeeding here must not reset a
+        // FACE counter; all counters are cleared only when the whole flow completes
+        // (recordFlowCompleted in execute, or completeMfa for a multi-step
+        // flow). The clear runs after this transaction has committed, on its own
+        // connection. An identifier-first Layer-1 has verified NO factor here, so it
+        // touches no strike counter; its login is recorded in the completion
+        // transaction with the MFA session.
         if (layer1IsPassword) {
+            effects.afterCommit(() -> loginAccountStateGuard.recordSuccess(resolvedUserId, AuthMethodType.PASSWORD));
             if (user.getFailedLoginAttempts() > 0) {
                 user.resetFailedLoginAttempts();
             }
@@ -309,7 +330,7 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
 
         log.info("AUDIT: User authenticated — layer1: {}, userId={}, ip={}, userAgent={}",
                 layer1IsPassword ? "PASSWORD" : layer1Methods,
-                user.getId(), command.getIpAddress(), command.getUserAgent());
+                resolvedUserId, command.getIpAddress(), command.getUserAgent());
 
         // Look up OAuth client name if login came from a widget/OAuth flow
         String oauthClientName = null;
@@ -322,7 +343,7 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
             }
         }
 
-        String userId = user.getId().toString();
+        String userId = resolvedUserId.toString();
         String email = user.getEmail();
         String clientName = oauthClientName;
         effects.afterCommit(() -> {
@@ -477,7 +498,8 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
 
         // No MFA required: single-factor login, issue JWT immediately with amr=pwd
         // (the verified PASSWORD Layer-1; an identifier-first Layer-1 always goes
-        // through MFA-pending above).
+        // through MFA-pending above). SECURITY (defect K3): every factor's strikes
+        // are cleared by execute once this transaction has committed.
         List<String> amr = layer1IsPassword ? List.of("pwd") : amrFor(firstFactor.layer1Methods());
         String accessToken = tokenGenerator.generateAccessToken(user.getEmail(), amr);
         RefreshToken refreshToken = refreshTokenService.createRefreshToken(

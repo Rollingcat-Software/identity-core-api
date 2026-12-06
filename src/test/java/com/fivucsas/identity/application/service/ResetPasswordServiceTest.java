@@ -27,6 +27,7 @@ class ResetPasswordServiceTest {
     @Mock private PasswordEncoderPort passwordEncoder;
     @Mock private EmailServicePort emailServicePort;
     @Mock private AuditLogPort auditLogPort;
+    @Mock private LoginAccountStateGuard loginAccountStateGuard;
 
     @InjectMocks
     private ResetPasswordService service;
@@ -57,6 +58,11 @@ class ResetPasswordServiceTest {
         verify(user).resetPassword("valid-token", "hashed-password");
         verify(user).resetFailedLoginAttempts();
         verify(userRepository).save(user);
+        // Defect K3 / review F3: a password reset clears ONLY the PASSWORD factor.
+        // Clearing every factor would release an active FACE lock and hand out a
+        // fresh 5-attempt FACE loop to anyone with mailbox access.
+        verify(loginAccountStateGuard).recordPasswordReset(userId);
+        verify(loginAccountStateGuard, never()).recordFlowCompleted(any());
         verify(emailServicePort).sendSecurityAlert(eq("user@test.com"), eq("Test User"), anyString());
         verify(auditLogPort).logSecurityEvent(
                 eq(userId.toString()), eq("PASSWORD_RESET_SUCCESS"), eq("127.0.0.1"), anyString());

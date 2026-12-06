@@ -9,9 +9,11 @@ import com.fivucsas.identity.infrastructure.adapter.BiometricProcessorClient;
 import com.fivucsas.identity.repository.UserRepository;
 import com.fivucsas.identity.security.JwtAuthenticationFilter;
 import com.fivucsas.identity.security.RateLimitService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.context.annotation.Import;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
@@ -63,6 +65,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
                 org.springframework.boot.autoconfigure.security.servlet.SecurityFilterAutoConfiguration.class
         })
 @ActiveProfiles("test")
+@Import(TrustedProxyIpResolver.class)
 @AutoConfigureMockMvc(addFilters = false)
 @DisplayName("NfcController.verifyMrz tests")
 class NfcControllerVerifyMrzTest {

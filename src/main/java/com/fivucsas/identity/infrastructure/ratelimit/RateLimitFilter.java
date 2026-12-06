@@ -4,6 +4,7 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.RedisTemplate;
@@ -29,6 +30,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class RateLimitFilter extends OncePerRequestFilter {
 
     private final RedisTemplate<String, String> redisTemplate;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
 
     // Rate limit: 100 requests per minute per IP
     private static final int MAX_REQUESTS = 100;
@@ -193,13 +195,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
     }
 
     private String getClientIdentifier(HttpServletRequest request) {
-        // Try X-Forwarded-For header first (for proxies/load balancers)
-        String xff = request.getHeader("X-Forwarded-For");
-        if (xff != null && !xff.isEmpty()) {
-            return xff.split(",")[0].trim();
-        }
-        // Fallback to remote address
-        return request.getRemoteAddr();
+        return trustedProxyIpResolver.resolve(request);
     }
 
     private boolean shouldSkipRateLimiting(String path) {

@@ -352,7 +352,7 @@ class AuthenticateUserServiceTest {
             // (REQUIRES_NEW so it survives the caller's rollback). It returns true when
             // THIS failure triggered the lock — that is what makes execute() raise
             // AccountLockedException instead of InvalidCredentialsException.
-            when(loginAccountStateGuard.recordFailedAttempt(any(), any(), any())).thenReturn(true);
+            when(loginAccountStateGuard.recordFailedAttempt(any(), any(), any(), any())).thenReturn(true);
 
             // When/Then — must surface AccountLockedException, NOT InvalidCredentialsException
             assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
@@ -365,7 +365,7 @@ class AuthenticateUserServiceTest {
                 });
 
             // The guard (not execute()) persists the strike now.
-            verify(loginAccountStateGuard).recordFailedAttempt(any(), any(), any());
+            verify(loginAccountStateGuard).recordFailedAttempt(any(), any(), any(), any());
         }
 
         @Test
@@ -1118,7 +1118,8 @@ class AuthenticateUserServiceTest {
             when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
             when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(false);
             List<Integer> openWhileRecording = new java.util.ArrayList<>();
-            when(loginAccountStateGuard.recordFailedAttempt(any(), any(), any())).thenAnswer(invocation -> {
+            when(loginAccountStateGuard.recordFailedAttempt(any(), eq(com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD),
+                    any(), any())).thenAnswer(invocation -> {
                 openWhileRecording.add(transactionManager.openTransactions());
                 return false;
             });
@@ -1177,6 +1178,32 @@ class AuthenticateUserServiceTest {
 
             assertThat(response.getAccessToken()).isEqualTo("access-token");
             assertThat(openDuringSideEffects).containsExactly("audit:0", "device:0");
+        }
+
+        @Test
+        @DisplayName("execute_WhenPasswordLoginCompletes_ShouldClearTheFactorStrikesAfterTheirTransactionsCommitted")
+        void execute_WhenPasswordLoginCompletes_ShouldClearTheFactorStrikesAfterTheirTransactionsCommitted() {
+            var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(true);
+            when(tokenGenerator.generateAccessToken("test@example.com", List.of("pwd"))).thenReturn("access-token");
+            when(refreshTokenService.createRefreshToken(eq(existingUser), any(), any())).thenReturn(refreshToken);
+            List<String> openWhileClearing = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                openWhileClearing.add("factor:" + transactionManager.openTransactions());
+                return null;
+            }).when(loginAccountStateGuard).recordSuccess(existingUser.getId(), passwordMethod);
+            org.mockito.Mockito.doAnswer(invocation -> {
+                openWhileClearing.add("flow:" + transactionManager.openTransactions());
+                return null;
+            }).when(loginAccountStateGuard).recordFlowCompleted(existingUser.getId());
+
+            AuthenticationResponse response = authenticateUserService.execute(validCommand);
+
+            assertThat(response.getAccessToken()).isEqualTo("access-token");
+            assertThat(openWhileClearing).containsExactly("factor:0", "flow:0");
+            verify(loginAccountStateGuard).enforceFactorAllowed(eq(existingUser.getId()), eq(passwordMethod),
+                    eq("test@example.com"), eq("192.168.1.1"), any());
         }
 
         @Test
