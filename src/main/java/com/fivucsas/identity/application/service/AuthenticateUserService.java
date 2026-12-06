@@ -116,7 +116,7 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
             throw recordRejectedPassword(rejected.userId, command);
         }
 
-        UUID userId = firstFactor.user().getId();
+        UUID userId = firstFactor.userId();
         Optional<Map<AuthMethodType, Boolean>> enrollmentHealth = firstFactor.hasLoginFlow()
                 ? probeEnrollmentHealth(userId)
                 : Optional.empty();
@@ -125,10 +125,6 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
                 effects -> completeLogin(command, firstFactor, enrollmentHealth, effects));
 
         if (!response.isMfaRequired()) {
-            // SECURITY (defect K3): the whole flow completed with no remaining step
-            // (the tokens were minted and their transaction committed), so every
-            // factor's strikes are cleared here, and only here, on its own connection.
-            loginAccountStateGuard.recordFlowCompleted(userId);
             // #15: single-factor login completed: UPSERT a UserDevice row so the
             // user surfaces in the dashboard Devices view. Best-effort (the impl
             // swallows all errors) so device tracking can never fail the login. Runs
@@ -140,7 +136,7 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
     }
 
     /** Outcome of the first-factor transaction, carried into the completion transaction. */
-    private record VerifiedFirstFactor(User user, boolean layer1IsPassword, Set<AuthMethodType> layer1Methods,
+    private record VerifiedFirstFactor(User user, UUID userId, boolean layer1IsPassword, Set<AuthMethodType> layer1Methods,
                                        UserResponse userResponse, boolean hasLoginFlow) {
     }
 
@@ -315,7 +311,7 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         // password was verified either way. SECURITY (defect K3): a successful factor
         // clears only ITS OWN strikes, so PASSWORD succeeding here must not reset a
         // FACE counter; all counters are cleared only when the whole flow completes
-        // (recordFlowCompleted in execute, or completeMfa for a multi-step
+        // (recordFlowCompleted in completeLogin, or completeMfa for a multi-step
         // flow). The clear runs after this transaction has committed, on its own
         // connection. An identifier-first Layer-1 has verified NO factor here, so it
         // touches no strike counter; its login is recorded in the completion
@@ -361,7 +357,7 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         }
 
         UserResponse userResponse = com.fivucsas.identity.application.mapper.UserResponseMapper.toResponse(user);
-        return new VerifiedFirstFactor(user, layer1IsPassword, layer1Methods, userResponse,
+        return new VerifiedFirstFactor(user, resolvedUserId, layer1IsPassword, layer1Methods, userResponse,
                 defaultLoginFlow.isPresent());
     }
 
@@ -498,8 +494,11 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
 
         // No MFA required: single-factor login, issue JWT immediately with amr=pwd
         // (the verified PASSWORD Layer-1; an identifier-first Layer-1 always goes
-        // through MFA-pending above). SECURITY (defect K3): every factor's strikes
-        // are cleared by execute once this transaction has committed.
+        // through MFA-pending above). SECURITY (defect K3): the whole flow completed
+        // with no remaining step, so every factor's strikes are cleared, and only
+        // here: after this transaction committed the tokens, on its own connection.
+        UUID completedUserId = firstFactor.userId();
+        effects.afterCommit(() -> loginAccountStateGuard.recordFlowCompleted(completedUserId));
         List<String> amr = layer1IsPassword ? List.of("pwd") : amrFor(firstFactor.layer1Methods());
         String accessToken = tokenGenerator.generateAccessToken(user.getEmail(), amr);
         RefreshToken refreshToken = refreshTokenService.createRefreshToken(

@@ -1154,6 +1154,7 @@ class AuthenticateUserServiceTest {
 
             assertThat(response.isMfaRequired()).isTrue();
             assertThat(openWhileProbing).containsExactly(0);
+            verify(loginAccountStateGuard, never()).recordFlowCompleted(any());
             assertThat(transactionManager.events()).containsExactly("begin", "commit", "begin", "commit");
         }
 
@@ -1178,6 +1179,47 @@ class AuthenticateUserServiceTest {
 
             assertThat(response.getAccessToken()).isEqualTo("access-token");
             assertThat(openDuringSideEffects).containsExactly("audit:0", "device:0");
+        }
+
+        @Test
+        @DisplayName("execute_WhenPasswordIsWrongAfterAnElapsedLock_ShouldClearTheLockBeforeCountingTheStrike")
+        void execute_WhenPasswordIsWrongAfterAnElapsedLock_ShouldClearTheLockBeforeCountingTheStrike() {
+            var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(false);
+            List<String> order = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                com.fivucsas.identity.application.service.transaction.DeferredEffects effects = invocation.getArgument(4);
+                effects.afterCompletion(() -> order.add("clear:" + transactionManager.openTransactions()));
+                return null;
+            }).when(loginAccountStateGuard).enforceFactorAllowed(any(), eq(passwordMethod), any(), any(), any());
+            when(loginAccountStateGuard.recordFailedAttempt(any(), eq(passwordMethod), any(), any()))
+                    .thenAnswer(invocation -> {
+                        order.add("strike:" + transactionManager.openTransactions());
+                        return false;
+                    });
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(InvalidCredentialsException.class);
+
+            assertThat(order).containsExactly("clear:0", "strike:0");
+            verify(loginAccountStateGuard, never()).recordFlowCompleted(any());
+        }
+
+        @Test
+        @DisplayName("execute_WhenThePasswordFactorIsLocked_ShouldNeitherCheckThePasswordNorCountAStrike")
+        void execute_WhenThePasswordFactorIsLocked_ShouldNeitherCheckThePasswordNorCountAStrike() {
+            var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
+            org.mockito.Mockito.doThrow(new AccountLockedException(60L)).when(loginAccountStateGuard)
+                    .enforceFactorAllowed(any(), eq(passwordMethod), any(), any(), any());
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(AccountLockedException.class);
+
+            verify(passwordEncoder, never()).matches(any(), any());
+            verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any(), any());
+            verify(loginAccountStateGuard, never()).recordFlowCompleted(any());
         }
 
         @Test

@@ -231,6 +231,10 @@
   strikes are cleared after that transaction committed, and every factor's strikes are
   cleared after the completion transaction minted the tokens. None of them opens a second
   connection while the login holds one.
+- `LoginFactorAttemptRepository.incrementAndLock`: a failure on a factor whose lock has
+  already elapsed restarts the count at 1 in the same statement. The next wrong attempt
+  after an expired lock can therefore never re-lock at once, even when the deferred
+  expired-lock clear did not run.
 - `spring.jpa.open-in-view: false`; `LoginOpenInViewConfig` re-registers Spring's
   open-in-view interceptor for every path except `/api/v1/auth/login`, so other endpoints
   (and the tenant-filter aspects that rely on a request-bound EntityManager outside
