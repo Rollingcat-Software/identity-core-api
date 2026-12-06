@@ -35,6 +35,11 @@ public interface LoginFactorAttemptRepository extends JpaRepository<LoginFactorA
      * {@code maxAttempts}. One statement ⇒ no lost update (F1) and no
      * duplicate-key failure on a concurrent first attempt (F2).
      *
+     * <p>A lock that has already elapsed restarts the count at 1 in the same
+     * statement, so the next failure after an expired lock never re-locks at
+     * once, even when the separate expired-lock clear did not run (it is a
+     * deferred effect on the login path and only logged when it fails).
+     *
      * <p>The row is locked by this statement until the surrounding
      * {@code REQUIRES_NEW} transaction commit, so the count read back by the
      * caller is the serialised value and the lock decision is made from it.
@@ -48,8 +53,13 @@ public interface LoginFactorAttemptRepository extends JpaRepository<LoginFactorA
                  CASE WHEN :maxAttempts <= 1 THEN :lockUntil ELSE NULL END,
                  now())
             ON CONFLICT (user_id, auth_method) DO UPDATE SET
-                failed_attempts = login_factor_attempts.failed_attempts + 1,
+                failed_attempts = CASE
+                    WHEN login_factor_attempts.locked_until <= now() THEN 1
+                    ELSE login_factor_attempts.failed_attempts + 1
+                END,
                 locked_until = CASE
+                    WHEN login_factor_attempts.locked_until <= now()
+                        THEN CASE WHEN :maxAttempts <= 1 THEN :lockUntil ELSE NULL END
                     WHEN login_factor_attempts.failed_attempts + 1 >= :maxAttempts
                         THEN :lockUntil
                     ELSE login_factor_attempts.locked_until

@@ -155,7 +155,8 @@ jobs:
             TenantSwitcherIsolationIT \
             IdentityBiometricConsentIT \
             IdentityBackfillIT \
-            RoleUnificationBackfillIT
+            RoleUnificationBackfillIT \
+            LoginConnectionPoolIT
 
       - name: Upload surefire reports on failure
         if: failure()

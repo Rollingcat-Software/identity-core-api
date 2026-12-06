@@ -1,6 +1,8 @@
 package com.fivucsas.identity.application.service;
 
 import com.fivucsas.identity.application.port.output.AuditLogPort;
+import com.fivucsas.identity.application.service.transaction.TrackingTransactionManager;
+import com.fivucsas.identity.application.service.transaction.TransactionRunner;
 import com.fivucsas.identity.domain.exception.AccountLockedException;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
 import com.fivucsas.identity.entity.LoginFactorAttempt;
@@ -15,7 +17,9 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -26,7 +30,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 /**
@@ -50,6 +56,8 @@ class LoginAccountStateGuardTest {
     @Mock private LoginFactorAttemptRepository loginFactorAttemptRepository;
     @Mock private AuditLogPort auditLogPort;
 
+    private final TrackingTransactionManager transactionManager = new TrackingTransactionManager();
+    private final TransactionRunner transactionRunner = new TransactionRunner(transactionManager);
     private LoginAccountStateGuard guard;
     private final Map<LoginFactorAttemptId, Counters> store = new HashMap<>();
     private final UUID userId = UUID.randomUUID();
@@ -62,7 +70,8 @@ class LoginAccountStateGuardTest {
 
     @BeforeEach
     void setUp() {
-        guard = new LoginAccountStateGuard(userRepository, loginFactorAttemptRepository, auditLogPort);
+        guard = new LoginAccountStateGuard(userRepository, loginFactorAttemptRepository, auditLogPort,
+                transactionRunner);
 
         // INSERT … ON CONFLICT DO UPDATE: one serialised +1, lock in the same step.
         lenient().when(loginFactorAttemptRepository.incrementAndLock(
@@ -72,9 +81,16 @@ class LoginAccountStateGuardTest {
                     int maxAttempts = inv.getArgument(2);
                     Instant lockUntil = inv.getArgument(3);
                     Counters counters = store.computeIfAbsent(id, key -> new Counters());
-                    counters.failed++;
-                    if (counters.failed >= maxAttempts) {
-                        counters.lockedUntil = lockUntil;
+                    boolean elapsedLock = counters.lockedUntil != null
+                            && !counters.lockedUntil.isAfter(Instant.now());
+                    if (elapsedLock) {
+                        counters.failed = 1;
+                        counters.lockedUntil = maxAttempts <= 1 ? lockUntil : null;
+                    } else {
+                        counters.failed++;
+                        if (counters.failed >= maxAttempts) {
+                            counters.lockedUntil = lockUntil;
+                        }
                     }
                     return 1;
                 });
@@ -237,6 +253,119 @@ class LoginAccountStateGuardTest {
         verify(loginFactorAttemptRepository).clearExpiredFactorLock(userId, AuthMethodType.FACE.name());
         assertThat(counters.lockedUntil).isNull();
         assertThat(counters.failed).isZero();
+    }
+
+    @Test
+    void recordFailedAttempt_WhenBelowThreshold_ShouldCommitTheStrikeThenAuditWithNoTransactionOpen() {
+        List<Integer> openWhileAuditing = new ArrayList<>();
+        doAnswer(invocation -> {
+            openWhileAuditing.add(transactionManager.openTransactions());
+            return null;
+        }).when(auditLogPort).logAuthenticationFailed(any(), any(), any());
+
+        boolean justLocked = guard.recordFailedAttempt(userId, AuthMethodType.PASSWORD, EMAIL, IP);
+
+        assertThat(justLocked).isFalse();
+        assertThat(openWhileAuditing).containsExactly(0);
+        assertThat(transactionManager.events()).containsExactly("begin", "commit");
+        verify(auditLogPort).logAuthenticationFailed(EMAIL, IP,
+                "Invalid credential (method PASSWORD, attempt 1/" + LoginAccountStateGuard.MAX_FAILED_ATTEMPTS + ")");
+    }
+
+    @Test
+    void recordFailedAttempt_WhenThresholdReached_ShouldLockTheFactorAndAuditTheLock() {
+        for (int i = 1; i < LoginAccountStateGuard.MAX_FAILED_ATTEMPTS; i++) {
+            guard.recordFailedAttempt(userId, AuthMethodType.FACE, EMAIL, IP);
+        }
+
+        boolean justLocked = guard.recordFailedAttempt(userId, AuthMethodType.FACE, EMAIL, IP);
+
+        assertThat(justLocked).isTrue();
+        assertThat(faceAttempt().isLocked()).isTrue();
+        verify(auditLogPort).logAuthenticationFailed(EMAIL, IP,
+                "Auth method FACE locked after " + LoginAccountStateGuard.MAX_FAILED_ATTEMPTS + " failed attempts");
+    }
+
+    @Test
+    void enforceFactorAllowed_WhenLockedInsideCallerTransaction_ShouldThrowAndAuditAfterTheCallerTransaction() {
+        for (int i = 0; i < LoginAccountStateGuard.MAX_FAILED_ATTEMPTS; i++) {
+            guard.recordFailedAttempt(userId, AuthMethodType.PASSWORD, EMAIL, IP);
+        }
+        transactionManager.events().clear();
+        List<Integer> openWhileAuditing = new ArrayList<>();
+        doAnswer(invocation -> {
+            openWhileAuditing.add(transactionManager.openTransactions());
+            return null;
+        }).when(auditLogPort).logAuthenticationFailed(any(), any(), any());
+
+        assertThatThrownBy(() -> transactionRunner.inTransaction(effects -> {
+            guard.enforceFactorAllowed(userId, AuthMethodType.PASSWORD, EMAIL, IP, effects);
+            return null;
+        })).isInstanceOf(AccountLockedException.class);
+
+        assertThat(transactionManager.events()).containsExactly("begin", "rollback");
+        assertThat(openWhileAuditing).containsExactly(0);
+        verify(auditLogPort).logAuthenticationFailed(EMAIL, IP, "Auth method PASSWORD locked");
+    }
+
+    @Test
+    void enforceFactorAllowed_WhenLockExpiredInsideCallerTransaction_ShouldClearItInItsOwnTransactionAfterwards() {
+        LoginFactorAttemptId passwordId = LoginFactorAttemptId.of(userId, AuthMethodType.PASSWORD.name());
+        Counters counters = new Counters();
+        counters.failed = LoginAccountStateGuard.MAX_FAILED_ATTEMPTS;
+        counters.lockedUntil = Instant.now().minusSeconds(1);
+        store.put(passwordId, counters);
+        List<Integer> openWhileClearing = new ArrayList<>();
+        doAnswer(invocation -> {
+            openWhileClearing.add(transactionManager.openTransactions());
+            counters.failed = 0;
+            counters.lockedUntil = null;
+            return 1;
+        }).when(loginFactorAttemptRepository).clearExpiredFactorLock(userId, AuthMethodType.PASSWORD.name());
+
+        transactionRunner.inTransaction(effects -> {
+            guard.enforceFactorAllowed(userId, AuthMethodType.PASSWORD, EMAIL, IP, effects);
+            verify(loginFactorAttemptRepository, never()).clearExpiredFactorLock(any(), anyString());
+            return null;
+        });
+
+        assertThat(openWhileClearing).containsExactly(1);
+        assertThat(transactionManager.events()).containsExactly("begin", "commit", "begin", "commit");
+        assertThat(counters.lockedUntil).isNull();
+        assertThat(counters.failed).isZero();
+    }
+
+    @Test
+    void enforceFactorAllowed_WhenLockExpiredAndTheCallerRollsBack_ShouldStillClearItSoTheNextFailureIsTheFirst() {
+        Counters counters = new Counters();
+        counters.failed = LoginAccountStateGuard.MAX_FAILED_ATTEMPTS;
+        counters.lockedUntil = Instant.now().minusSeconds(1);
+        store.put(LoginFactorAttemptId.of(userId, AuthMethodType.PASSWORD.name()), counters);
+
+        assertThatThrownBy(() -> transactionRunner.inTransaction(effects -> {
+            guard.enforceFactorAllowed(userId, AuthMethodType.PASSWORD, EMAIL, IP, effects);
+            throw new IllegalStateException("wrong password");
+        })).isInstanceOf(IllegalStateException.class);
+
+        verify(loginFactorAttemptRepository).clearExpiredFactorLock(userId, AuthMethodType.PASSWORD.name());
+        boolean justLocked = guard.recordFailedAttempt(userId, AuthMethodType.PASSWORD, EMAIL, IP);
+        assertThat(justLocked).isFalse();
+        assertThat(counters.failed).isEqualTo(1);
+        assertThat(counters.lockedUntil).isNull();
+    }
+
+    @Test
+    void recordFailedAttempt_WhenAnElapsedLockWasNeverCleared_ShouldCountTheFailureAsTheFirst() {
+        Counters counters = new Counters();
+        counters.failed = LoginAccountStateGuard.MAX_FAILED_ATTEMPTS;
+        counters.lockedUntil = Instant.now().minusSeconds(1);
+        store.put(LoginFactorAttemptId.of(userId, AuthMethodType.PASSWORD.name()), counters);
+
+        boolean justLocked = guard.recordFailedAttempt(userId, AuthMethodType.PASSWORD, EMAIL, IP);
+
+        assertThat(justLocked).isFalse();
+        assertThat(counters.failed).isEqualTo(1);
+        assertThat(counters.lockedUntil).isNull();
     }
 
     private LoginFactorAttempt faceAttempt() {
