@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### 2026-12-06 - The MFA step, identifier-first begin and pre-flight keep one connection (#285)
+
+- `POST /auth/mfa/step` (`VerifyMfaStepService.execute`) is no longer one `@Transactional`
+  method. A step runs a transaction that locks the session row and runs the gates; a
+  factor checked by a remote service (`VerifyMfaStepHandler.callsRemoteService`: FACE,
+  VOICE, PUZZLE, SMS) is verified with no transaction and no pooled connection, and a
+  second transaction re-locks the row and applies the verdict only if the session did not
+  move on meanwhile (otherwise HTTP 409 `STEP_ALREADY_PROCESSED`). Audit rows, strikes,
+  the per-factor clears (K3) and the device upsert run after the transaction ended, each
+  on its own single connection; the enrollment probe of the next step runs with none.
+- `POST /auth/login/begin` and `POST /auth/login/preflight` are split the same way;
+  `LoginAccountStateGuard.enforceLoginAllowed` and `enforceFactorAllowed` read inside the
+  caller's transaction and defer their writes. Open-in-view is now off for all four
+  login entry points (`LoginOpenInViewConfig`).
+- `LoginConnectionPoolIT` covers concurrent final, mid-flow and failed FACE steps and
+  concurrent begins with a pool of 2; it needs `RUN_INTEGRATION=true` and a Docker engine
+  that Testcontainers 1.20.4 can reach.
+
 ### 2026-11-30 - X-Forwarded-For trusted only from the measured proxy network (security)
 
 - Every per-IP rate-limit bucket and audit record is keyed by
