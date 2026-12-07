@@ -43,6 +43,15 @@ public interface ManageEnrollmentUseCase {
     void revokeEnrollment(UUID userId, AuthMethodType methodType);
 
     /**
+     * Whether an enrollment ROW exists for the user + method, regardless of its
+     * status. Callers that auto-revoke as a side-effect (e.g. deleting the last
+     * WebAuthn credential) must ask this first: {@link #revokeEnrollment} throws
+     * when no row exists, which — inside a caller's transaction — marks it
+     * rollback-only and turns an otherwise successful delete into a 500 (Y8).
+     */
+    boolean hasEnrollment(UUID userId, AuthMethodType methodType);
+
+    /**
      * Idempotently ensure an ENROLLED row exists for a DEVICE-BOUND method
      * (WebAuthn FINGERPRINT / HARDWARE_KEY) that is created OUTSIDE the
      * start→complete flow — the WebAuthn register ceremony saves a credential

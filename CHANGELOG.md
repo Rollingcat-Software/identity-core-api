@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### 2026-11-30 - Fail-closed auth-flow lookup + passkey delete without enrollment row (security)
+
+- **Y1 — single-factor downgrade on auth-flow lookup failure.** After the password was verified,
+  `AuthenticateUserService` wrapped the tenant default-flow lookup in a broad `catch (Exception)`
+  that only logged. A `DataAccessException` (or any other evaluation failure) therefore fell
+  through to the single-factor token mint, so a two-step MFA tenant could receive a one-factor JWT
+  on a transient DB error. The catch is now narrow: `DataAccessException` → new
+  `AuthFlowUnavailableException` (HTTP 503, `AUTH_FLOW_UNAVAILABLE`, audited
+  `auth_flow_unavailable`); any other exception → `InvalidCredentialsException` (401, audited
+  `auth_flow_evaluation_failed`). Neither path issues an access or refresh token.
+- **Y8 (#299) — deleting the last platform passkey returned 500 when no FINGERPRINT enrollment row
+  existed.** `WebAuthnCredentialService` auto-revokes the matching enrollment after the last
+  credential of a transport class is removed; `ManageEnrollmentService.revokeEnrollment` throws
+  `EntityNotFoundException` when the row is missing, and that RuntimeException (even caught in the
+  caller) marks the shared transaction rollback-only, so the commit failed and the deletion was
+  lost. The service now asks the new `ManageEnrollmentUseCase.hasEnrollment(userId, methodType)`
+  first and no-ops when the row does not exist. Delete now returns 204 in that case.
+- Tests: `AuthenticateUserServiceTest` (DataAccessException → 503, unknown → InvalidCredentials,
+  no token either way) and `WebAuthnCredentialServiceTest` (last platform credential without an
+  enrollment row deletes cleanly and never calls `revokeEnrollment`).
+
 ### 2026-11-23 - Regression test for the tenant member count (#233)
 
 - The production fix for #233 landed in #203: `ManageTenantService.mapToResponse`

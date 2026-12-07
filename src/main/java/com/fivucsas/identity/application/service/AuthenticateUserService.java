@@ -118,7 +118,7 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
 
         UUID userId = firstFactor.userId();
         Optional<Map<AuthMethodType, Boolean>> enrollmentHealth = firstFactor.hasLoginFlow()
-                ? probeEnrollmentHealth(userId)
+                ? probeEnrollmentHealth(userId, command)
                 : Optional.empty();
 
         AuthenticationResponse response = transactionRunner.inTransaction(
@@ -253,9 +253,15 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         // engine is OFF by default. When OFF for this tenant we resolve NO
         // Layer-1 methods → layer1IsPassword=true → the hard password gate +
         // legacy step-2/["PASSWORD"] flow run EXACTLY as before.
-        Optional<AuthFlow> defaultLoginFlow = findDefaultLoginFlow(user);
+        UUID resolvedUserId = user.getId();
+        FlowLookup flowLookup = findDefaultLoginFlow(user);
+        Optional<AuthFlow> defaultLoginFlow = flowLookup.flow();
         boolean configDriven = user.getTenant() != null
                 && configDrivenLoginPolicy.isEnabledFor(user.getTenant().getId());
+        if (configDriven && flowLookup.failure() != null) {
+            // Y1: the config-driven engine cannot pick Layer-1 without the flow.
+            throw failFlowEvaluationClosed(command, resolvedUserId, effects, flowLookup.failure());
+        }
         Set<AuthMethodType> layer1Methods = configDriven
                 ? resolveLayer1Methods(user, defaultLoginFlow)
                 : Set.of();
@@ -295,7 +301,6 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         // when it is locked: a FACE lock must NOT block the password, and a
         // password success must not clear FACE strikes (see recordSuccess below).
         // Read inside this transaction; its writes run after it ends (#285).
-        UUID resolvedUserId = user.getId();
         if (layer1IsPassword) {
             loginAccountStateGuard.enforceFactorAllowed(
                     resolvedUserId, AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress(), effects);
@@ -358,22 +363,59 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
 
         UserResponse userResponse = com.fivucsas.identity.application.mapper.UserResponseMapper.toResponse(user);
         return new VerifiedFirstFactor(user, resolvedUserId, layer1IsPassword, layer1Methods, userResponse,
-                defaultLoginFlow.isPresent());
+                // A failed lookup counts as "has a flow": completeLogin repeats it after
+                // the password was verified and fails closed there (Y1), instead of
+                // reading the failure as "no flow configured" (single-factor mint).
+                defaultLoginFlow.isPresent() || flowLookup.failure() != null);
     }
 
     /**
      * Enrollment health for the flow's step filtering, computed once per login and
      * outside any transaction: for FACE / VOICE it asks the biometric-processor over
-     * HTTP, which must not happen while a connection is held. A failure falls back to
-     * the single-factor path, exactly as the former in-transaction catch-all did.
+     * HTTP, which must not happen while a connection is held. A failure fails the
+     * login closed (Y1): falling back to the single-factor path would downgrade a
+     * multi-step tenant to one factor on a transient error.
      */
-    private Optional<Map<AuthMethodType, Boolean>> probeEnrollmentHealth(UUID userId) {
+    private Optional<Map<AuthMethodType, Boolean>> probeEnrollmentHealth(UUID userId, AuthenticateUserCommand command) {
         try {
             return Optional.of(enrollmentHealthService.validateEnrollments(userId));
         } catch (Exception e) {
-            log.warn("Failed to check tenant auth flow for user {}: {}", userId, e.getMessage(), e);
-            return Optional.empty();
+            // No transaction is open here, so the audit row can be written at once.
+            RuntimeException closed = flowEvaluationFailure(userId, e);
+            auditLogPort.logAuthenticationFailed(command.getEmail(), command.getIpAddress(),
+                    flowFailureReason(e));
+            throw closed;
         }
+    }
+
+    /**
+     * Y1: the auth-flow evaluation after the password check failed. Returns the
+     * exception to throw: a retryable 503 for a persistence failure, a plain
+     * credential failure otherwise. Never a token.
+     */
+    private RuntimeException flowEvaluationFailure(UUID userId, Exception cause) {
+        if (cause instanceof org.springframework.dao.DataAccessException) {
+            log.error("AUDIT: Login aborted: auth-flow lookup failed for user {}: {}",
+                    userId, cause.getMessage(), cause);
+            return new com.fivucsas.identity.domain.exception.AuthFlowUnavailableException(cause);
+        }
+        log.error("AUDIT: Login aborted: unexpected auth-flow evaluation failure for user {}: {}",
+                userId, cause.getMessage(), cause);
+        return new InvalidCredentialsException();
+    }
+
+    private static String flowFailureReason(Exception cause) {
+        return cause instanceof org.springframework.dao.DataAccessException
+                ? "auth_flow_unavailable" : "auth_flow_evaluation_failed";
+    }
+
+    /** Same as {@link #flowEvaluationFailure} for code inside a transaction: audits after it ended. */
+    private RuntimeException failFlowEvaluationClosed(AuthenticateUserCommand command, UUID userId,
+                                                      DeferredEffects effects, Exception cause) {
+        RuntimeException closed = flowEvaluationFailure(userId, cause);
+        effects.afterCompletion(() -> auditLogPort.logAuthenticationFailed(command.getEmail(),
+                command.getIpAddress(), flowFailureReason(cause)));
+        return closed;
     }
 
     private AuthenticationResponse completeLogin(AuthenticateUserCommand command, VerifiedFirstFactor firstFactor,
@@ -474,8 +516,16 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
                 effects.afterCompletion(() -> auditLogPort.logAuthenticationFailed(command.getEmail(),
                         command.getIpAddress(), "needs_enrollment:" + e.getMethod()));
                 throw e;
+            } catch (org.springframework.dao.DataAccessException e) {
+                // Y1: the flow evaluation after the password check failed at the
+                // persistence layer. Do NOT fall through to the single-factor mint: a
+                // two-step MFA tenant would otherwise be downgraded to one factor by a
+                // transient DB error. Fail closed with a retryable 503.
+                throw failFlowEvaluationClosed(command, firstFactor.userId(), effects, e);
             } catch (Exception e) {
-                log.warn("Failed to check tenant auth flow for user {}: {}", user.getId(), e.getMessage(), e);
+                // Y1: unknown evaluation failure: fail closed with NO token. An internal
+                // error must never be treated as "no MFA configured".
+                throw failFlowEvaluationClosed(command, firstFactor.userId(), effects, e);
             }
         }
 
@@ -630,16 +680,20 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
      * tenant has no default flow, or the lookup fails (the caller then falls back to
      * the legacy PASSWORD login, as before).
      */
-    private Optional<AuthFlow> findDefaultLoginFlow(User user) {
+    /** Result of the default-flow lookup; {@code failure} is set when the lookup itself threw. */
+    private record FlowLookup(Optional<AuthFlow> flow, Exception failure) {
+    }
+
+    private FlowLookup findDefaultLoginFlow(User user) {
         if (user.getTenant() == null) {
-            return Optional.empty();
+            return new FlowLookup(Optional.empty(), null);
         }
         try {
-            return authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
-                    user.getTenant().getId(), OperationType.APP_LOGIN);
+            return new FlowLookup(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    user.getTenant().getId(), OperationType.APP_LOGIN), null);
         } catch (Exception e) {
             log.warn("Failed to check tenant auth flow for user {}: {}", user.getId(), e.getMessage(), e);
-            return Optional.empty();
+            return new FlowLookup(Optional.empty(), e);
         }
     }
 
