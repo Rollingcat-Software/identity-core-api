@@ -14,8 +14,10 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -66,6 +68,7 @@ public class SoftDeletePurgeJob {
     private final UserRepository userRepository;
     private final AuditLogPort auditLogPort;
     private final BiometricDeletionOutboxPort biometricDeletionOutbox;
+    private final PlatformTransactionManager transactionManager;
 
     @PersistenceContext
     private EntityManager entityManager;
@@ -108,6 +111,11 @@ public class SoftDeletePurgeJob {
         Instant cutoff = Instant.now().minus(RETENTION_WINDOW);
         int purged = 0;
         List<UUID> purgedIds = new ArrayList<>();
+        // purgeBatch() runs in its own transaction per batch. A programmatic template is
+        // used because a self-invocation would bypass the Spring proxy and run the native
+        // "SET LOCAL" / delete statements with no transaction (TransactionRequiredException).
+        TransactionTemplate batchTx = new TransactionTemplate(transactionManager);
+        batchTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
 
         while (true) {
             Page<User> batch = userRepository.findPurgeCandidates(
@@ -115,7 +123,9 @@ public class SoftDeletePurgeJob {
             if (batch.isEmpty()) {
                 break;
             }
-            int batchPurged = purgeBatch(batch.getContent(), purgedIds);
+            List<User> users = batch.getContent();
+            Integer done = batchTx.execute(status -> purgeBatch(users, purgedIds));
+            int batchPurged = done == null ? 0 : done;
             purged += batchPurged;
             if (batchPurged < BATCH_SIZE) {
                 break;   // fewer than batch-size means we've drained the set
@@ -140,11 +150,11 @@ public class SoftDeletePurgeJob {
     }
 
     /**
-     * Deletes a batch of users in a single transaction. The {@code REQUIRES_NEW}
-     * propagation means a failure in one batch doesn't poison the whole purge run.
+     * Deletes a batch of users. Must be called inside a transaction (see {@link #purge()},
+     * which wraps each batch in a {@code REQUIRES_NEW} transaction so a failure in one
+     * batch doesn't poison the whole purge run).
      */
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
-    protected int purgeBatch(List<User> users, List<UUID> purgedIdsOut) {
+    int purgeBatch(List<User> users, List<UUID> purgedIdsOut) {
         // Bypass V53 forbid_hard_delete trigger for this legitimate GDPR Art. 17 / KVKK
         // hard-purge transaction. SET LOCAL is automatically reset at TX commit/rollback,
         // so the bypass cannot leak into other sessions or other TXs in this thread.
