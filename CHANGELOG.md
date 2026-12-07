@@ -200,6 +200,15 @@
   (own admin 200, other tenant's admin 403 with the use case never called, member 403, ROOT 200).
 - Sweep: no other `hasPermission(#tenantId, ...)` guard lacks the tenant check.
 
+### 2026-11-09 - Public client meta reports whether a redirect_uri is registered
+
+- `GET /oauth2/clients/{clientId}/public` takes an optional `redirect_uri` and then
+  returns `redirect_uri_allowed` (`OAuth2Client.isRedirectUriAllowed`, the same check
+  `/authorize` uses). Without the parameter the response is unchanged. The hosted login
+  page (web-app `fix/hosted-login-mobile-return`) uses it so Cancel and its OAuth error
+  redirect go only to a registered URI (RFC 6749 section 4.1.2.1). The answer only says
+  whether a URI is registered for a client, which `/authorize` already reveals.
+
 ### 2026-11-09 - OAuth2 code exchange persists the refresh token it returns
 
 - `OAuth2Service` is `@Transactional(readOnly = true)` at class level and the
