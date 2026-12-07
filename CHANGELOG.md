@@ -14,6 +14,38 @@
   COUNT for each tenant runs under the bypass. The test fails if the bypass is ever
   removed from `mapToResponse`. No production change in this PR.
 
+### 2026-11-23 - Role entity filters soft-deleted rows (#242)
+
+- `Role.softDelete()` stamps `deleted_at` and clears `is_active`, but the entity had no
+  read-side soft-delete guard, unlike `User`, `Tenant` and `UserEnrollment`. Tombstoned
+  roles therefore kept appearing in `findById` / `findAll` / `findByTenantId` results,
+  role lists and join-to-Role or lazy-proxy paths, and could surface as a 500 in new
+  code. Added `@SQLRestriction("deleted_at IS NULL")` to the entity. The explicit
+  `...AndDeletedAtIsNull` repository methods stay as defence in depth.
+- Lazy-proxy guard: `UserRole.role` (a LAZY `@ManyToOne` with no `@NotFound`) is read
+  by `UserRole.isValid()` on login, refresh, `/auth/me` and MFA completion. A proxy to
+  a soft-deleted role now resolves to null instead of throwing
+  `EntityNotFoundException`; `isValid()` already skips a null role. This protects the
+  grants that were left behind before this change.
+- `ManageRoleService.deleteRole` now clears the role's `user_roles` rows in the same
+  transaction. Otherwise a soft-deleted role would leave an assignment that
+  `findById` can no longer load, which the admin could neither see nor revoke.
+- `ManageUserRoleService.revokeRoleFromUser` now verifies the ASSIGNMENT
+  (`existsByIdUserIdAndIdRoleId`) instead of the live role row, so a grant left by a
+  pre-fix delete can still be revoked through the API. Assigning a soft-deleted role
+  still answers 404 (the role is not loadable), which is the intended behaviour.
+- Known pre-existing limitation, unchanged: `roles` has
+  `UNIQUE (tenant_id, name)` across deleted rows (V3 `unique_tenant_role_name`), and
+  `createRole` only checks live rows. Re-creating a soft-deleted role's name therefore
+  still hits a DB unique violation (23505). `@SQLRestriction` is read-side only and
+  does not affect this.
+- `RoleSoftDeleteAnnotationsTest` (unit, reflection) fails without the annotation and
+  also pins the `@NotFound(IGNORE)` proxy guard, the `deleted_at` mapping and the
+  `softDelete()` state transition. `ManageRoleServiceDeleteRoleTest` pins the
+  assignment cleanup and the system-role refusal.
+  `ManageUserRoleServiceRevokeTest` pins the revoke of a grant whose role is no
+  longer loadable.
+
 ### 2026-11-30 - X-Forwarded-For trusted only from the measured proxy network (security)
 
 - Every per-IP rate-limit bucket and audit record is keyed by
@@ -211,6 +243,80 @@
 - `TenantAuthMethodSecurityTest` exercises both endpoints through the real method-security wiring
   (own admin 200, other tenant's admin 403 with the use case never called, member 403, ROOT 200).
 - Sweep: no other `hasPermission(#tenantId, ...)` guard lacks the tenant check.
+
+### 2026-11-09 - Face/voice enroll stores the template under the enrolled user's tenant (#284)
+
+- `POST /api/v1/biometric/enroll/{userId}` (image) and `POST /api/v1/enrollment/submit` forwarded
+  a null tenant, so biometric-processor stored the row with `tenant_id` NULL; the next login's
+  `EnrollmentHealthService` probe (tenant-scoped to the user's tenant) answered "missing" and
+  auto-revoked the FACE enrollment (`NEEDS_ENROLLMENT`).
+- New `security.BiometricEnrollmentTenantResolver`, the one place the face enroll endpoints
+  (image, multi-image, embedding, `/enrollment/submit`) and the voice embedding enroll get their
+  bio tenant from: the tenant of the user being enrolled (`UserRepository.findTenantIdById`, the
+  same lookup the probe uses), `null` only for a tenant-less user. A client `tenant_id` is no
+  longer trusted (kept on the wire, logged and ignored when it differs). The tenant-less
+  `enrollFace(UUID, MultipartFile)` and `enrollFaceMulti(UUID, List)` overloads are removed from
+  `BiometricServicePort`, so a caller cannot drop the tenant by accident.
+- Cross-tenant guard on every enroll endpoint, including the legacy
+  `POST /api/v1/biometric/voice/enroll/{userId}` (`assertMayEnroll`): enrolling ANOTHER user
+  requires access to that user's tenant (`canAccessTenant`: same tenant or ROOT), else 403; a
+  tenant-less subject can be enrolled by itself or ROOT only. "Self" is the same predicate as
+  `@PreAuthorize` (`UserSecurityService.isCurrentUser`). An unknown subject is 404 for ROOT and
+  403 for anyone else, so user ids of other tenants cannot be probed. The resolver runs in its
+  own read-only transaction (`TenantFilterBypass` needs one). Before, the embedding endpoints
+  stored under whatever body `tenant_id` was sent.
+- Existing templates outside the user's tenant (NULL tenant, or a tenant a client sent before
+  this change): when the tenant-scoped face probe says "no", the health check now probes once
+  more without a tenant and keeps FACE enrolled if a template exists (WARN log), because bio's
+  1:1 verify (`find_by_user_id`) matches on user id only, so those templates still verify.
+  Unknown (outage) still fails open. Login needs no data migration. 1:N search does: it reads
+  only CENTROID rows of the caller's tenant, and re-enrolling does NOT fix an existing centroid
+  (bio's `save()` updates the centroid without touching `tenant_id`; needs a
+  biometric-processor change). Until that bio change ships, the backfill in the #284 PR is the only
+  way to make those users findable by `/biometric/search`.
+
+### 2026-11-09 - Public client meta reports whether a redirect_uri is registered
+
+- `GET /oauth2/clients/{clientId}/public` takes an optional `redirect_uri` and then
+  returns `redirect_uri_allowed` (`OAuth2Client.isRedirectUriAllowed`, the same check
+  `/authorize` uses). Without the parameter the response is unchanged. The hosted login
+  page (web-app `fix/hosted-login-mobile-return`) uses it so Cancel and its OAuth error
+  redirect go only to a registered URI (RFC 6749 section 4.1.2.1). The answer only says
+  whether a URI is registered for a client, which `/authorize` already reveals.
+
+### 2026-11-09 - OAuth2 code exchange persists the refresh token it returns
+
+- `OAuth2Service` is `@Transactional(readOnly = true)` at class level and the
+  `exchangeCode` overloads had no method-level transaction, so the
+  `authorization_code` exchange ran read-only. The refresh token minted inside it was
+  saved into a transaction that never flushes: the client received a wire token whose
+  row never existed. Every later `refresh_token` grant failed with "Refresh token not
+  found or has been revoked" and the mobile app was sent back to sign-in once its
+  access token expired. Production evidence: `refresh_tokens` holds no row with a
+  `client_id` at all, and family `eec7942c-...` logged for the 2026-11-03 22:02:49
+  exchange for `fivucsas-mobile` does not exist. The `exchangeCode` overloads are now
+  write transactions; `OAuth2ServiceTransactionBoundaryTest` pins the resolved attribute.
+- `OAuth2RefreshTokenPersistenceIntegrationTest` (real PostgreSQL via Testcontainers, real
+  Redis) runs the whole path: mint a PKCE code, exchange it, then refresh with the returned
+  `refresh_token`. Without the fix it fails with 0 `refresh_tokens` rows for the user; with
+  it the row exists and the refresh grant rotates the token.
+
+### 2026-11-09 - FACE step failures are audited with their real cause
+
+- A FACE step that reached the verifier and got `verified=false` was audited as
+  `missing_face_image` whenever the client sent an embedding instead of an image (the
+  reason was guessed from the request payload, which has no `image` key on the embedding
+  path). Seen on production on 2026-11-09 08:22:13. `MfaStepResult` now carries an
+  optional handler-reported reason (`MfaStepResult.fail(String)`), the FACE handler
+  reports `face_mismatch`, `face_spoof_detected`, `face_verifier_no_verdict` or
+  `missing_face_image` (constants in `MfaFailureReasons`), and `VerifyMfaStepService`
+  audits that reason. Its payload-based fallback no longer calls an embedding submission
+  "missing image".
+- `MfaFailureReasons` is now the single definition of every MFA audit reason (20
+  constants). `VerifyMfaStepService.resolveFailureReason` and the legacy
+  `AuthController.resolveFailureReason` use the constants instead of string literals, so
+  the values are unchanged. Tests use the constants; `MfaFailureReasonsTest` is the one
+  place that pins the wire values (they are queried in the audit log by name).
 
 ### 2026-11-09 - Login no longer starves the connection pool (#285)
 
