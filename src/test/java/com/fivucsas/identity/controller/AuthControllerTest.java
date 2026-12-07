@@ -36,6 +36,8 @@ import com.fivucsas.identity.repository.UserEnrollmentRepository;
 import com.fivucsas.identity.security.JwtAuthenticationFilter;
 import com.fivucsas.identity.security.RateLimitService;
 import com.fivucsas.identity.service.RefreshTokenService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
+import org.springframework.context.annotation.Import;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -81,6 +83,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
             org.springframework.boot.autoconfigure.security.servlet.SecurityFilterAutoConfiguration.class
         })
 @ActiveProfiles("test")
+@Import(TrustedProxyIpResolver.class)
 @AutoConfigureMockMvc(addFilters = false)
 @DisplayName("Auth Controller Tests")
 class AuthControllerTest {

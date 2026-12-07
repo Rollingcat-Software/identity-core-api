@@ -9,6 +9,11 @@ import java.util.UUID;
 
 public interface ManageEnrollmentUseCase {
     List<EnrollmentResponse> getUserEnrollments(UUID userId);
+    /**
+     * Starts an enrollment for the user. The row is tagged with the user's own tenant;
+     * {@code tenantId} may be {@code null}, and when present it must equal that tenant
+     * or the call fails with {@link IllegalArgumentException}.
+     */
     EnrollmentResponse startEnrollment(UUID userId, UUID tenantId, AuthMethodType methodType);
     EnrollmentResponse completeEnrollment(UUID userId, AuthMethodType methodType, String enrollmentData);
 
@@ -36,6 +41,15 @@ public interface ManageEnrollmentUseCase {
                                BigDecimal livenessScore);
 
     void revokeEnrollment(UUID userId, AuthMethodType methodType);
+
+    /**
+     * Whether an enrollment ROW exists for the user + method, regardless of its
+     * status. Callers that auto-revoke as a side-effect (e.g. deleting the last
+     * WebAuthn credential) must ask this first: {@link #revokeEnrollment} throws
+     * when no row exists, which — inside a caller's transaction — marks it
+     * rollback-only and turns an otherwise successful delete into a 500 (Y8).
+     */
+    boolean hasEnrollment(UUID userId, AuthMethodType methodType);
 
     /**
      * Idempotently ensure an ENROLLED row exists for a DEVICE-BOUND method

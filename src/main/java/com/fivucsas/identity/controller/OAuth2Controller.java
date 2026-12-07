@@ -10,6 +10,7 @@ import com.fivucsas.identity.entity.User;
 import com.fivucsas.identity.domain.repository.UserRepository;
 import com.fivucsas.identity.repository.MfaSessionRepository;
 import com.fivucsas.identity.security.RateLimitService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -60,6 +61,7 @@ public class OAuth2Controller {
     private final UserRepository userRepository;
     private final AuditLogPort auditLogPort;
     private final RateLimitService rateLimitService;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
 
     @Value("${app.hosted-login-url:https://verify.fivucsas.com/login}")
     private String hostedLoginUrl;
@@ -284,10 +286,18 @@ public class OAuth2Controller {
      *
      * Returns the publicly displayable metadata the hosted login page needs to render
      * branding ("You're signing in to ACME"). No auth required — rate-limited upstream.
+     *
+     * <p>With an optional {@code redirect_uri} the response also carries
+     * {@code redirect_uri_allowed}: whether that URI is registered for the client
+     * ({@link OAuth2Client#isRedirectUriAllowed}). The hosted page may send the user
+     * back to {@code redirect_uri} before any code is minted (Cancel, a structured
+     * OAuth error), and RFC 6749 section 4.1.2.1 forbids that for an unverified URI.
      */
     @GetMapping("/clients/{clientId}/public")
     @Operation(summary = "Public client metadata for hosted-login branding")
-    public ResponseEntity<?> getClientPublicMeta(@PathVariable("clientId") String clientId) {
+    public ResponseEntity<?> getClientPublicMeta(
+            @PathVariable("clientId") String clientId,
+            @RequestParam(value = "redirect_uri", required = false) String redirectUri) {
         OAuth2Client client = clientRepository.findByClientIdAndActiveTrue(clientId).orElse(null);
         if (client == null || !client.isValid()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
@@ -305,6 +315,9 @@ public class OAuth2Controller {
                 ? "FIVUCSAS"
                 : (client.getTenant() != null ? client.getTenant().getName() : null);
         response.put("tenant_name", tenantName);
+        if (redirectUri != null) {
+            response.put("redirect_uri_allowed", client.isRedirectUriAllowed(redirectUri));
+        }
         return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "public, max-age=60").body(response);
     }
 
@@ -418,18 +431,12 @@ public class OAuth2Controller {
     }
 
     /**
-     * Resolve the request's actor IP, honoring an upstream X-Forwarded-For
-     * proxy header (Traefik in prod). Mirrors the helper in
-     * {@code RateLimitInterceptor} — kept local to avoid widening the
-     * interceptor's API surface for an unrelated callsite.
+     * Resolve the request's actor IP through the shared
+     * {@link TrustedProxyIpResolver} (K4): XFF is honored only from a
+     * configured trusted proxy, and then the right-most untrusted hop is used.
      */
     private String getClientIP(HttpServletRequest request) {
-        if (request == null) return null;
-        String xfHeader = request.getHeader("X-Forwarded-For");
-        if (xfHeader == null || xfHeader.isBlank()) {
-            return request.getRemoteAddr();
-        }
-        return xfHeader.split(",")[0].trim();
+        return trustedProxyIpResolver.resolve(request);
     }
 
     /**

@@ -107,6 +107,15 @@ class AuthenticateUserServiceTest {
     private com.fivucsas.identity.application.service.mfa.AvailableMethodsResolver availableMethodsResolver =
             new com.fivucsas.identity.application.service.mfa.AvailableMethodsResolver();
 
+    // Real runner over a resource-less manager: login phases run their real
+    // transaction boundaries, and tests can see whether a transaction is open (#285).
+    private final com.fivucsas.identity.application.service.transaction.TrackingTransactionManager transactionManager =
+            new com.fivucsas.identity.application.service.transaction.TrackingTransactionManager();
+
+    @org.mockito.Spy
+    private com.fivucsas.identity.application.service.transaction.TransactionRunner transactionRunner =
+            new com.fivucsas.identity.application.service.transaction.TransactionRunner(transactionManager);
+
     @InjectMocks
     private AuthenticateUserService authenticateUserService;
 
@@ -130,6 +139,9 @@ class AuthenticateUserServiceTest {
             .firstName("John")
             .lastName("Doe")
             .status(UserStatus.ACTIVE)
+            // Y1 — a real user always has a tenant; without one the (now
+            // fail-closed) flow lookup would NPE and refuse the login.
+            .tenant(Tenant.builder().id(UUID.randomUUID()).name("Acme").status(TenantStatus.ACTIVE).build())
             .isBiometricEnrolled(false)
             .verificationCount(0)
             .createdAt(Instant.now())
@@ -191,6 +203,8 @@ class AuthenticateUserServiceTest {
                 .address("123 Main St")
                 .idNumber("12345678901")
                 .status(UserStatus.ACTIVE)
+                // Y1 — real users always have a tenant (see setUp note).
+                .tenant(Tenant.builder().id(UUID.randomUUID()).name("Acme").status(TenantStatus.ACTIVE).build())
                 .isBiometricEnrolled(true)
                 .verificationCount(5)
                                   .enrolledAt(Instant.now().minus(Duration.ofDays(10)))                  .lastVerifiedAt(Instant.now().minus(Duration.ofDays(1)))
@@ -343,7 +357,7 @@ class AuthenticateUserServiceTest {
             // (REQUIRES_NEW so it survives the caller's rollback). It returns true when
             // THIS failure triggered the lock — that is what makes execute() raise
             // AccountLockedException instead of InvalidCredentialsException.
-            when(loginAccountStateGuard.recordFailedAttempt(any(), any(), any())).thenReturn(true);
+            when(loginAccountStateGuard.recordFailedAttempt(any(), any(), any(), any())).thenReturn(true);
 
             // When/Then — must surface AccountLockedException, NOT InvalidCredentialsException
             assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
@@ -356,7 +370,7 @@ class AuthenticateUserServiceTest {
                 });
 
             // The guard (not execute()) persists the strike now.
-            verify(loginAccountStateGuard).recordFailedAttempt(any(), any(), any());
+            verify(loginAccountStateGuard).recordFailedAttempt(any(), any(), any(), any());
         }
 
         @Test
@@ -370,6 +384,8 @@ class AuthenticateUserServiceTest {
                 .firstName("John")
                 .lastName("Doe")
                 .status(UserStatus.ACTIVE)
+                // Y1 — real users always have a tenant (see setUp note).
+                .tenant(Tenant.builder().id(UUID.randomUUID()).name("Acme").status(TenantStatus.ACTIVE).build())
                 .isLocked(true)
                 .lockedUntil(Instant.now().minusSeconds(1))
                 .failedLoginAttempts(5)
@@ -1099,6 +1115,292 @@ class AuthenticateUserServiceTest {
             assertThat(response.getAccessToken()).isEqualTo("access-token");
             verify(passwordEncoder).matches("Password123!", VALID_BCRYPT_HASH);
             verify(mfaSessionRepository, never()).save(any());
+        }
+
+        @Test
+        @DisplayName("Y1: auth-flow lookup DataAccessException after the password check ⇒ 503, no token")
+        void authFlowLookupDatabaseErrorFailsClosed() {
+            UUID tenantId = UUID.randomUUID();
+            User user = tenantUser(tenantId);
+
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(true);
+            when(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    any(UUID.class), any(com.fivucsas.identity.domain.model.auth.OperationType.class)))
+                    .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("db down"));
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(com.fivucsas.identity.domain.exception.AuthFlowUnavailableException.class);
+
+            // A two-step MFA tenant must NEVER be downgraded to one factor by a
+            // transient DB error: no token, no refresh token.
+            verify(tokenGenerator, never()).generateAccessToken(any(), any());
+            verify(refreshTokenService, never()).createRefreshToken(any(), any(), any());
+        }
+
+        @Test
+        @DisplayName("Y1: unknown auth-flow evaluation failure ⇒ fail closed with InvalidCredentials, no token")
+        void authFlowUnknownFailureFailsClosedWithoutToken() {
+            UUID tenantId = UUID.randomUUID();
+            User user = tenantUser(tenantId);
+
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(true);
+            when(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    any(UUID.class), any(com.fivucsas.identity.domain.model.auth.OperationType.class)))
+                    .thenThrow(new IllegalStateException("unexpected"));
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(InvalidCredentialsException.class);
+
+            verify(tokenGenerator, never()).generateAccessToken(any(), any());
+            verify(refreshTokenService, never()).createRefreshToken(any(), any(), any());
+        }
+
+        // -- Connection use (#285): never two connections, never HTTP inside a transaction --
+
+        @Test
+        @DisplayName("execute_WhenPasswordIsWrong_ShouldRecordTheStrikeAfterTheLoginTransactionRolledBack")
+        void execute_WhenPasswordIsWrong_ShouldRecordTheStrikeAfterTheLoginTransactionRolledBack() {
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(false);
+            List<Integer> openWhileRecording = new java.util.ArrayList<>();
+            when(loginAccountStateGuard.recordFailedAttempt(any(), eq(com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD),
+                    any(), any())).thenAnswer(invocation -> {
+                openWhileRecording.add(transactionManager.openTransactions());
+                return false;
+            });
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(InvalidCredentialsException.class);
+
+            assertThat(openWhileRecording).containsExactly(0);
+            assertThat(transactionManager.events()).containsExactly("begin", "rollback");
+        }
+
+        @Test
+        @DisplayName("execute_WhenTenantHasALoginFlow_ShouldProbeEnrollmentsOnceOutsideAnyTransaction")
+        void execute_WhenTenantHasALoginFlow_ShouldProbeEnrollmentsOnceOutsideAnyTransaction() {
+            UUID tenantId = UUID.randomUUID();
+            User user = tenantUser(tenantId);
+            var password = method(com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD, true);
+            var emailOtp = method(com.fivucsas.identity.domain.model.auth.AuthMethodType.EMAIL_OTP, false);
+            var loginFlow = flow(tenantId, step(1, password), step(2, emailOtp));
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(true);
+            when(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    eq(tenantId), eq(com.fivucsas.identity.domain.model.auth.OperationType.APP_LOGIN)))
+                    .thenReturn(Optional.of(loginFlow));
+            List<Integer> openWhileProbing = new java.util.ArrayList<>();
+            when(enrollmentHealthService.validateEnrollments(user.getId())).thenAnswer(invocation -> {
+                openWhileProbing.add(transactionManager.openTransactions());
+                return java.util.Map.of();
+            });
+
+            AuthenticationResponse response = authenticateUserService.execute(validCommand);
+
+            assertThat(response.isMfaRequired()).isTrue();
+            assertThat(openWhileProbing).containsExactly(0);
+            verify(loginAccountStateGuard, never()).recordFlowCompleted(any());
+            assertThat(transactionManager.events()).containsExactly("begin", "commit", "begin", "commit");
+        }
+
+        @Test
+        @DisplayName("execute_WhenLoginSucceeds_ShouldWriteTheLoginAuditAndDeviceAfterTheirTransactionsEnded")
+        void execute_WhenLoginSucceeds_ShouldWriteTheLoginAuditAndDeviceAfterTheirTransactionsEnded() {
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(true);
+            when(tokenGenerator.generateAccessToken("test@example.com", List.of("pwd"))).thenReturn("access-token");
+            when(refreshTokenService.createRefreshToken(eq(existingUser), any(), any())).thenReturn(refreshToken);
+            List<String> openDuringSideEffects = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                openDuringSideEffects.add("audit:" + transactionManager.openTransactions());
+                return null;
+            }).when(auditLogPort).logUserAuthenticated(any(), any(), any(), any());
+            org.mockito.Mockito.doAnswer(invocation -> {
+                openDuringSideEffects.add("device:" + transactionManager.openTransactions());
+                return null;
+            }).when(manageDeviceUseCase).recordLoginDevice(any(), any());
+
+            AuthenticationResponse response = authenticateUserService.execute(validCommand);
+
+            assertThat(response.getAccessToken()).isEqualTo("access-token");
+            assertThat(openDuringSideEffects).containsExactly("audit:0", "device:0");
+        }
+
+        @Test
+        @DisplayName("execute_WhenPasswordIsWrongAfterAnElapsedLock_ShouldClearTheLockBeforeCountingTheStrike")
+        void execute_WhenPasswordIsWrongAfterAnElapsedLock_ShouldClearTheLockBeforeCountingTheStrike() {
+            var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(false);
+            List<String> order = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                com.fivucsas.identity.application.service.transaction.DeferredEffects effects = invocation.getArgument(4);
+                effects.afterCompletion(() -> order.add("clear:" + transactionManager.openTransactions()));
+                return null;
+            }).when(loginAccountStateGuard).enforceFactorAllowed(any(), eq(passwordMethod), any(), any(), any());
+            when(loginAccountStateGuard.recordFailedAttempt(any(), eq(passwordMethod), any(), any()))
+                    .thenAnswer(invocation -> {
+                        order.add("strike:" + transactionManager.openTransactions());
+                        return false;
+                    });
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(InvalidCredentialsException.class);
+
+            assertThat(order).containsExactly("clear:0", "strike:0");
+            verify(loginAccountStateGuard, never()).recordFlowCompleted(any());
+        }
+
+        @Test
+        @DisplayName("execute_WhenThePasswordFactorIsLocked_ShouldNeitherCheckThePasswordNorCountAStrike")
+        void execute_WhenThePasswordFactorIsLocked_ShouldNeitherCheckThePasswordNorCountAStrike() {
+            var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
+            org.mockito.Mockito.doThrow(new AccountLockedException(60L)).when(loginAccountStateGuard)
+                    .enforceFactorAllowed(any(), eq(passwordMethod), any(), any(), any());
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(AccountLockedException.class);
+
+            verify(passwordEncoder, never()).matches(any(), any());
+            verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any(), any());
+            verify(loginAccountStateGuard, never()).recordFlowCompleted(any());
+        }
+
+        @Test
+        @DisplayName("execute_WhenPasswordLoginCompletes_ShouldClearTheFactorStrikesAfterTheirTransactionsCommitted")
+        void execute_WhenPasswordLoginCompletes_ShouldClearTheFactorStrikesAfterTheirTransactionsCommitted() {
+            var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(true);
+            when(tokenGenerator.generateAccessToken("test@example.com", List.of("pwd"))).thenReturn("access-token");
+            when(refreshTokenService.createRefreshToken(eq(existingUser), any(), any())).thenReturn(refreshToken);
+            List<String> openWhileClearing = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                openWhileClearing.add("factor:" + transactionManager.openTransactions());
+                return null;
+            }).when(loginAccountStateGuard).recordSuccess(existingUser.getId(), passwordMethod);
+            org.mockito.Mockito.doAnswer(invocation -> {
+                openWhileClearing.add("flow:" + transactionManager.openTransactions());
+                return null;
+            }).when(loginAccountStateGuard).recordFlowCompleted(existingUser.getId());
+
+            AuthenticationResponse response = authenticateUserService.execute(validCommand);
+
+            assertThat(response.getAccessToken()).isEqualTo("access-token");
+            assertThat(openWhileClearing).containsExactly("factor:0", "flow:0");
+            verify(loginAccountStateGuard).enforceFactorAllowed(eq(existingUser.getId()), eq(passwordMethod),
+                    eq("test@example.com"), eq("192.168.1.1"), any());
+        }
+
+        @Test
+        @DisplayName("execute_WhenPasswordVerifiedButAnEnrollmentIsMissing_ShouldKeepTheFirstFactorCommitAndAuditAfterRollback")
+        void execute_WhenPasswordVerifiedButAnEnrollmentIsMissing_ShouldKeepTheFirstFactorCommitAndAuditAfterRollback() {
+            UUID tenantId = UUID.randomUUID();
+            User user = tenantUser(tenantId);
+            for (int i = 0; i < 2; i++) {
+                user.incrementFailedLoginAttempts();
+            }
+            var password = method(com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD, true);
+            var face = method(com.fivucsas.identity.domain.model.auth.AuthMethodType.FACE, true);
+            var loginFlow = flow(tenantId, step(1, password), step(2, face));
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(true);
+            when(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    eq(tenantId), eq(com.fivucsas.identity.domain.model.auth.OperationType.APP_LOGIN)))
+                    .thenReturn(Optional.of(loginFlow));
+            when(enrollmentHealthService.validateEnrollments(user.getId())).thenReturn(
+                    java.util.Map.of(com.fivucsas.identity.domain.model.auth.AuthMethodType.FACE, false));
+            List<String> openWhileSaving = new java.util.ArrayList<>();
+            when(userRepository.save(user)).thenAnswer(invocation -> {
+                openWhileSaving.add("failed=" + user.getFailedLoginAttempts()
+                        + ", lastLogin=" + (user.getLastLoginAt() != null)
+                        + ", open=" + transactionManager.openTransactions());
+                return user;
+            });
+            List<Integer> openWhileAuditing = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                openWhileAuditing.add(transactionManager.openTransactions());
+                return null;
+            }).when(auditLogPort).logAuthenticationFailed(
+                    "test@example.com", "192.168.1.1", "needs_enrollment:FACE");
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(com.fivucsas.identity.domain.exception.NeedsEnrollmentException.class);
+
+            // The password was verified, so the first-factor transaction committed its
+            // strike reset and last_login_at; the completion transaction rolled back.
+            assertThat(openWhileSaving).containsExactly("failed=0, lastLogin=true, open=1");
+            assertThat(transactionManager.events()).containsExactly("begin", "commit", "begin", "rollback");
+            assertThat(openWhileAuditing).containsExactly(0);
+            verify(mfaSessionRepository, never()).save(any());
+        }
+
+        @Test
+        @DisplayName("execute_WhenIdentifierFirstLayer1VerifiesNoFactor_ShouldNotResetTheStrikeCounter")
+        void execute_WhenIdentifierFirstLayer1VerifiesNoFactor_ShouldNotResetTheStrikeCounter() {
+            UUID tenantId = UUID.randomUUID();
+            User user = tenantUser(tenantId);
+            for (int i = 0; i < 3; i++) {
+                user.incrementFailedLoginAttempts();
+            }
+            var emailOtp = method(com.fivucsas.identity.domain.model.auth.AuthMethodType.EMAIL_OTP, false);
+            var loginFlow = flow(tenantId, step(1, emailOtp));
+            when(configDrivenLoginPolicy.isEnabledFor(tenantId)).thenReturn(true); // engine ON
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    eq(tenantId), eq(com.fivucsas.identity.domain.model.auth.OperationType.APP_LOGIN)))
+                    .thenReturn(Optional.of(loginFlow));
+            // The probe fails, so no MFA session opens and the login reaches the
+            // single-factor mint with no verified factor, which must refuse it.
+            when(enrollmentHealthService.validateEnrollments(user.getId()))
+                    .thenThrow(new IllegalStateException("probe failed"));
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(InvalidCredentialsException.class);
+
+            assertThat(user.getFailedLoginAttempts()).isEqualTo(3);
+            assertThat(user.getLastLoginAt()).isNull();
+            verify(userRepository, never()).save(any());
+            verify(auditLogPort).logAuthenticationFailed(
+                    "test@example.com", "192.168.1.1", "auth_flow_evaluation_failed");
+        }
+
+        @Test
+        @DisplayName("execute_WhenIdentifierFirstLayer1OpensAnMfaSession_ShouldRecordTheLoginWithoutResettingTheStrikeCounter")
+        void execute_WhenIdentifierFirstLayer1OpensAnMfaSession_ShouldRecordTheLoginWithoutResettingTheStrikeCounter() {
+            UUID tenantId = UUID.randomUUID();
+            User user = tenantUser(tenantId);
+            for (int i = 0; i < 3; i++) {
+                user.incrementFailedLoginAttempts();
+            }
+            var emailOtp = method(com.fivucsas.identity.domain.model.auth.AuthMethodType.EMAIL_OTP, false);
+            var loginFlow = flow(tenantId, step(1, emailOtp));
+            when(configDrivenLoginPolicy.isEnabledFor(tenantId)).thenReturn(true); // engine ON
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    eq(tenantId), eq(com.fivucsas.identity.domain.model.auth.OperationType.APP_LOGIN)))
+                    .thenReturn(Optional.of(loginFlow));
+            when(enrollmentHealthService.validateEnrollments(user.getId())).thenReturn(java.util.Map.of());
+            when(userRepository.findById(user.getId())).thenReturn(Optional.of(user));
+            List<String> savedState = new java.util.ArrayList<>();
+            when(userRepository.save(user)).thenAnswer(invocation -> {
+                savedState.add("failed=" + user.getFailedLoginAttempts()
+                        + ", lastLogin=" + (user.getLastLoginAt() != null)
+                        + ", events=" + transactionManager.events());
+                return user;
+            });
+
+            AuthenticationResponse response = authenticateUserService.execute(validCommand);
+
+            assertThat(response.isMfaRequired()).isTrue();
+            // No factor is verified yet: the strike counter is left for the factor
+            // check at /auth/mfa/step to reset. last_login_at is recorded in the
+            // completion transaction, together with the MFA session it belongs to.
+            assertThat(savedState).containsExactly("failed=3, lastLogin=true, events=[begin, commit, begin]");
+            assertThat(response.getUser().getLastLoginAt()).isNotNull();
         }
     }
 }

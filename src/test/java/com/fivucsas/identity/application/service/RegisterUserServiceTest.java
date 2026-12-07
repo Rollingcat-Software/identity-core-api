@@ -20,7 +20,8 @@ import com.fivucsas.identity.entity.TenantEmailDomain;
 import com.fivucsas.identity.entity.TenantStatus;
 import com.fivucsas.identity.entity.User;
 import com.fivucsas.identity.entity.UserStatus;
-import com.fivucsas.identity.service.RefreshTokenService;
+import com.fivucsas.identity.application.port.output.UserRegistrationPort;
+import com.fivucsas.identity.infrastructure.persistence.mapper.UserMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -42,6 +43,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
@@ -70,7 +72,7 @@ class RegisterUserServiceTest {
     private TokenGenerationPort tokenGenerator;
 
     @Mock
-    private RefreshTokenService refreshTokenService;
+    private UserRegistrationPort userRegistrationPort;
 
     @Mock
     private AuditLogPort auditLogPort;
@@ -87,11 +89,16 @@ class RegisterUserServiceTest {
     @Mock
     private com.fivucsas.identity.application.port.output.MemberRoleAssignmentPort memberRoleAssignmentPort;
 
+    @Mock
+    private com.fivucsas.identity.infrastructure.multitenancy.TenantFilterBypass tenantFilterBypass;
+
     @InjectMocks
     private RegisterUserService registerUserService;
 
     private RegisterUserCommand validCommand;
     private User savedUser;
+    private com.fivucsas.identity.domain.model.user.User domainUser;
+    private UserRegistrationPort.RegistrationOutcome registrationOutcome;
     private RefreshToken refreshToken;
     private Tenant testTenant;
 
@@ -135,6 +142,12 @@ class RegisterUserServiceTest {
             .expiryDate(Instant.now().plus(Duration.ofDays(7)))
             .build();
 
+        // The registration output port persists the entity and hands the service
+        // the pure domain model + the refresh token it minted.
+        domainUser = UserMapper.toDomain(savedUser);
+        registrationOutcome = new UserRegistrationPort.RegistrationOutcome(domainUser, refreshToken);
+        lenient().when(userRegistrationPort.register(any())).thenReturn(registrationOutcome);
+
         // Configure tenant repository mock to return test tenant.
         // FAIL-CLOSED fix (security): RegisterUserService no longer drops an
         // unmatched-domain registration into an ARBITRARY tenant (the removed
@@ -147,6 +160,11 @@ class RegisterUserServiceTest {
         // = 100) for the existing happy-path tests. The dedicated quota
         // exceedance test below overrides this stub explicitly.
         lenient().when(userRepository.countByTenantId(any())).thenReturn(0L);
+        // F3: registration runs inside TenantFilterBypass (suppresses the
+        // request-asserted tenant for the repository calls). The unit test has no
+        // Hibernate Session, so pass the work straight through.
+        lenient().when(tenantFilterBypass.runWithoutTenantFilter(any()))
+            .thenAnswer(inv -> ((java.util.function.Supplier<?>) inv.getArgument(0)).get());
     }
 
     @Nested
@@ -159,10 +177,7 @@ class RegisterUserServiceTest {
             // Given
             when(userRepository.existsByEmail("test@example.com")).thenReturn(false);
             when(passwordEncoder.encode("Password123!")).thenReturn(VALID_BCRYPT_HASH);
-            when(userRepository.save(any(User.class))).thenReturn(savedUser);
-            when(tokenGenerator.generateAccessToken("test@example.com")).thenReturn("access-token");
-            when(refreshTokenService.createRefreshToken(eq(savedUser), eq("192.168.1.1"), eq("Mozilla/5.0")))
-                .thenReturn(refreshToken);
+                        when(tokenGenerator.generateAccessToken("test@example.com")).thenReturn("access-token");
 
             // When
             AuthenticationResponse response = registerUserService.execute(validCommand);
@@ -179,9 +194,10 @@ class RegisterUserServiceTest {
 
             verify(userRepository).existsByEmail("test@example.com");
             verify(passwordEncoder).encode("Password123!");
-            verify(userRepository).save(any(User.class));
+            verify(userRegistrationPort).register(any());
             verify(tokenGenerator).generateAccessToken("test@example.com");
-            verify(refreshTokenService).createRefreshToken(savedUser, "192.168.1.1", "Mozilla/5.0");
+            verify(userRegistrationPort).register(argThat(r ->
+                "192.168.1.1".equals(r.ipAddress()) && "Mozilla/5.0".equals(r.userAgent())));
         }
 
         @Test
@@ -190,26 +206,23 @@ class RegisterUserServiceTest {
             // Given
             when(userRepository.existsByEmail("test@example.com")).thenReturn(false);
             when(passwordEncoder.encode("Password123!")).thenReturn(VALID_BCRYPT_HASH);
-            when(userRepository.save(any(User.class))).thenReturn(savedUser);
-            when(tokenGenerator.generateAccessToken("test@example.com")).thenReturn("access-token");
-            when(refreshTokenService.createRefreshToken(any(), any(), any())).thenReturn(refreshToken);
-
-            ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
+                        when(tokenGenerator.generateAccessToken("test@example.com")).thenReturn("access-token");
+            
+            ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
 
             // When
             registerUserService.execute(validCommand);
 
             // Then
-            verify(userRepository).save(userCaptor.capture());
-            User capturedUser = userCaptor.getValue();
+            verify(userRegistrationPort).register(userCaptor.capture());
+            UserRegistrationPort.NewUserRegistration capturedUser = userCaptor.getValue();
 
-            assertThat(capturedUser.getEmail()).isEqualTo("test@example.com");
-            assertThat(capturedUser.getPasswordHash()).isEqualTo(VALID_BCRYPT_HASH);
-            assertThat(capturedUser.getFirstName()).isEqualTo("John");
-            assertThat(capturedUser.getLastName()).isEqualTo("Doe");
-            assertThat(capturedUser.getStatus()).isEqualTo(UserStatus.ACTIVE);
-            assertThat(capturedUser.isBiometricEnrolled()).isFalse();
-            assertThat(capturedUser.getVerificationCount()).isEqualTo(0);
+            assertThat(capturedUser.email()).isEqualTo("test@example.com");
+            assertThat(capturedUser.passwordHash()).isEqualTo(VALID_BCRYPT_HASH);
+            assertThat(capturedUser.firstName()).isEqualTo("John");
+            assertThat(capturedUser.lastName()).isEqualTo("Doe");
+            assertThat(capturedUser.tenantId()).isEqualTo(testTenant.getId());
         }
     }
 
@@ -229,7 +242,7 @@ class RegisterUserServiceTest {
                 .hasMessageContaining("test@example.com");
 
             verify(userRepository).existsByEmail("test@example.com");
-            verify(userRepository, never()).save(any());
+            verify(userRegistrationPort, never()).register(any());
             verify(tokenGenerator, never()).generateAccessToken(any());
         }
 
@@ -251,7 +264,7 @@ class RegisterUserServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Invalid email format");
 
-            verify(userRepository, never()).save(any());
+            verify(userRegistrationPort, never()).register(any());
         }
 
         @Test
@@ -271,7 +284,7 @@ class RegisterUserServiceTest {
             assertThatThrownBy(() -> registerUserService.execute(emptyNameCommand))
                 .isInstanceOf(IllegalArgumentException.class);
 
-            verify(userRepository, never()).save(any());
+            verify(userRegistrationPort, never()).register(any());
         }
 
         @Test
@@ -291,7 +304,7 @@ class RegisterUserServiceTest {
             assertThatThrownBy(() -> registerUserService.execute(nullNameCommand))
                 .isInstanceOf(IllegalArgumentException.class);
 
-            verify(userRepository, never()).save(any());
+            verify(userRegistrationPort, never()).register(any());
         }
     }
 
@@ -314,17 +327,15 @@ class RegisterUserServiceTest {
 
             when(userRepository.existsByEmail("test@example.com")).thenReturn(false);
             when(passwordEncoder.encode("Password123!")).thenReturn(VALID_BCRYPT_HASH);
-            when(userRepository.save(any(User.class))).thenReturn(savedUser);
-            when(tokenGenerator.generateAccessToken("test@example.com")).thenReturn("access-token");
-            when(refreshTokenService.createRefreshToken(eq(savedUser), isNull(), isNull()))
-                .thenReturn(refreshToken);
+                        when(tokenGenerator.generateAccessToken("test@example.com")).thenReturn("access-token");
 
             // When
             AuthenticationResponse response = registerUserService.execute(commandWithNulls);
 
             // Then
             assertThat(response).isNotNull();
-            verify(refreshTokenService).createRefreshToken(savedUser, null, null);
+            verify(userRegistrationPort).register(argThat(r ->
+                r.ipAddress() == null && r.userAgent() == null));
         }
 
         @Test
@@ -338,13 +349,14 @@ class RegisterUserServiceTest {
                 .lastName("O'Connor")
                 .build();
 
-            User userWithSpecialName = User.builder()
+            com.fivucsas.identity.domain.model.user.User userWithSpecialName =
+                com.fivucsas.identity.domain.model.user.User.builder()
                 .id(UUID.randomUUID())
                 .email("test@example.com")
                 .passwordHash(VALID_BCRYPT_HASH)
                 .firstName("José-María")
                 .lastName("O'Connor")
-                .status(UserStatus.ACTIVE)
+                .status(com.fivucsas.identity.domain.model.user.UserStatus.ACTIVE)
                 .isBiometricEnrolled(false)
                 .verificationCount(0)
                 .createdAt(Instant.now())
@@ -353,10 +365,10 @@ class RegisterUserServiceTest {
 
             when(userRepository.existsByEmail("test@example.com")).thenReturn(false);
             when(passwordEncoder.encode("Password123!")).thenReturn(VALID_BCRYPT_HASH);
-            when(userRepository.save(any(User.class))).thenReturn(userWithSpecialName);
+            when(userRegistrationPort.register(any())).thenReturn(
+                new UserRegistrationPort.RegistrationOutcome(userWithSpecialName, refreshToken));
             when(tokenGenerator.generateAccessToken("test@example.com")).thenReturn("access-token");
-            when(refreshTokenService.createRefreshToken(any(), any(), any())).thenReturn(refreshToken);
-
+            
             // When
             AuthenticationResponse response = registerUserService.execute(specialNameCommand);
 
@@ -419,9 +431,9 @@ class RegisterUserServiceTest {
             // Critical: count must have been queried; user must NOT be saved;
             // no token issued.
             verify(userRepository).countByTenantId(cappedTenant.getId());
-            verify(userRepository, never()).save(any(User.class));
+            verify(userRegistrationPort, never()).register(any());
             verify(tokenGenerator, never()).generateAccessToken(any());
-            verify(refreshTokenService, never()).createRefreshToken(any(), any(), any());
+            verify(userRegistrationPort, never()).register(any());
         }
 
         @Test
@@ -441,10 +453,8 @@ class RegisterUserServiceTest {
             when(userRepository.countByTenantId(nearCapTenant.getId())).thenReturn(4L);
             when(userRepository.existsByEmail("test@example.com")).thenReturn(false);
             when(passwordEncoder.encode("Password123!")).thenReturn(VALID_BCRYPT_HASH);
-            when(userRepository.save(any(User.class))).thenReturn(savedUser);
-            when(tokenGenerator.generateAccessToken("test@example.com")).thenReturn("access-token");
-            when(refreshTokenService.createRefreshToken(any(), any(), any())).thenReturn(refreshToken);
-
+                        when(tokenGenerator.generateAccessToken("test@example.com")).thenReturn("access-token");
+            
             ReflectionTestUtils.setField(registerUserService, "defaultTenantSlug", "near-cap-tenant");
             when(tenantEmailDomainRepository.findByIdEmailDomainIgnoreCaseAndVerifiedTrue("example.com"))
                 .thenReturn(Optional.empty());
@@ -457,7 +467,7 @@ class RegisterUserServiceTest {
             // Then
             assertThat(response).isNotNull();
             assertThat(response.getAccessToken()).isEqualTo("access-token");
-            verify(userRepository).save(any(User.class));
+            verify(userRegistrationPort).register(any());
         }
     }
 
@@ -505,25 +515,8 @@ class RegisterUserServiceTest {
             when(passwordEncoder.encode(anyString())).thenReturn(VALID_BCRYPT_HASH);
             // Ensure the persisted User has an ID — RegisterUserService.execute()
             // immediately calls savedUser.getId().toString() for audit logging.
-            when(userRepository.save(any(User.class))).thenAnswer(inv -> {
-                User input = inv.getArgument(0);
-                return User.builder()
-                    .id(UUID.randomUUID())
-                    .email(input.getEmail())
-                    .passwordHash(input.getPasswordHash())
-                    .firstName(input.getFirstName())
-                    .lastName(input.getLastName())
-                    .tenant(input.getTenant())
-                    .status(input.getStatus())
-                    .isBiometricEnrolled(input.isBiometricEnrolled())
-                    .verificationCount(input.getVerificationCount())
-                    .createdAt(Instant.now())
-                    .updatedAt(Instant.now())
-                    .build();
-            });
-            when(tokenGenerator.generateAccessToken(emailAddress)).thenReturn("access-token");
-            when(refreshTokenService.createRefreshToken(any(), any(), any())).thenReturn(refreshToken);
-        }
+                        when(tokenGenerator.generateAccessToken(emailAddress)).thenReturn("access-token");
+                    }
 
         @Test
         @DisplayName("marun.edu.tr resolves to Marmara tenant via tenant_email_domains")
@@ -540,9 +533,10 @@ class RegisterUserServiceTest {
             registerUserService.execute(registrationFor(emailAddress));
 
             // Then — saved user is on the Marmara tenant
-            ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
-            verify(userRepository).save(userCaptor.capture());
-            assertThat(userCaptor.getValue().getTenant().getId()).isEqualTo(MARMARA_TENANT_ID);
+            ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
+            verify(userRegistrationPort).register(userCaptor.capture());
+            assertThat(userCaptor.getValue().tenantId()).isEqualTo(MARMARA_TENANT_ID);
 
             // Legacy fall-back must NOT be consulted when new-table lookup hits.
             verify(tenantRepository, never()).findByLegacyDomainIgnoreCase(anyString());
@@ -593,10 +587,10 @@ class RegisterUserServiceTest {
             registerUserService.execute(registrationFor(emailAddress));
 
             // Then
-            ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
-            verify(userRepository).save(userCaptor.capture());
-            assertThat(userCaptor.getValue().getTenant().getId()).isEqualTo(MARMARA_TENANT_ID);
-            assertThat(userCaptor.getValue().getTenant().getSlug()).isEqualTo("marmara");
+            ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
+            verify(userRegistrationPort).register(userCaptor.capture());
+            assertThat(userCaptor.getValue().tenantId()).isEqualTo(MARMARA_TENANT_ID);
         }
 
         /**
@@ -639,40 +633,39 @@ class RegisterUserServiceTest {
 
                 registerUserService.execute(registrationFor(emailAddress));
 
-                ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
-                verify(userRepository).save(userCaptor.capture());
-                assertThat(userCaptor.getValue().getTenant().getId()).isEqualTo(MARMARA_TENANT_ID);
+                ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                    ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
+                verify(userRegistrationPort).register(userCaptor.capture());
+                assertThat(userCaptor.getValue().tenantId()).isEqualTo(MARMARA_TENANT_ID);
             }
 
             @Test
-            @DisplayName("gmail.com is rejected when targeting an enforcing tenant via TenantContext")
+            @DisplayName("gmail.com is rejected when the default catch-all tenant enforces domain matching")
             void disallowedDomainRejectedUnderEnforcement() {
                 String emailAddress = "outsider@gmail.com";
                 Tenant marmara = enforcingMarmara();
 
-                // Target Marmara explicitly (invitation/multi-tenant header path)
-                // so resolution lands on the enforcing tenant regardless of domain.
-                com.fivucsas.identity.infrastructure.multitenancy.TenantContext.setCurrentTenant(MARMARA_TENANT_ID);
-                try {
-                    when(tenantRepository.findById(MARMARA_TENANT_ID)).thenReturn(Optional.of(marmara));
-                    // gmail.com is not owned by any tenant.
-                    when(tenantEmailDomainRepository.findByIdEmailDomainIgnoreCaseAndVerifiedTrue("gmail.com"))
-                        .thenReturn(Optional.empty());
-                    when(userRepository.existsByEmail(emailAddress)).thenReturn(false);
+                // K5 (#297): the request-asserted TenantContext no longer chooses
+                // the tenant, so target the enforcing tenant via the trusted
+                // default catch-all (an operator-provisioned path).
+                ReflectionTestUtils.setField(registerUserService, "defaultTenantSlug", "marmara");
+                when(tenantRepository.findBySlug("marmara")).thenReturn(Optional.of(marmara));
+                // gmail.com is not owned by any tenant.
+                when(tenantEmailDomainRepository.findByIdEmailDomainIgnoreCaseAndVerifiedTrue("gmail.com"))
+                    .thenReturn(Optional.empty());
+                when(tenantRepository.findByLegacyDomainIgnoreCase("gmail.com")).thenReturn(Optional.empty());
+                when(userRepository.existsByEmail(emailAddress)).thenReturn(false);
 
-                    assertThatThrownBy(() -> registerUserService.execute(registrationFor(emailAddress)))
-                        .isInstanceOf(com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException.class)
-                        .satisfies(ex -> assertThat(
-                            ((com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException) ex)
-                                .getEmailDomain()).isEqualTo("gmail.com"));
+                assertThatThrownBy(() -> registerUserService.execute(registrationFor(emailAddress)))
+                    .isInstanceOf(com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException.class)
+                    .satisfies(ex -> assertThat(
+                        ((com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException) ex)
+                            .getEmailDomain()).isEqualTo("gmail.com"));
 
-                    // Rejected before persistence / token issuance / bcrypt hash.
-                    verify(userRepository, never()).save(any(User.class));
-                    verify(tokenGenerator, never()).generateAccessToken(any());
-                    verify(passwordEncoder, never()).encode(any());
-                } finally {
-                    com.fivucsas.identity.infrastructure.multitenancy.TenantContext.clear();
-                }
+                // Rejected before persistence / token issuance / bcrypt hash.
+                verify(userRegistrationPort, never()).register(any());
+                verify(tokenGenerator, never()).generateAccessToken(any());
+                verify(passwordEncoder, never()).encode(any());
             }
 
             @Test
@@ -684,20 +677,19 @@ class RegisterUserServiceTest {
                 // othertenant.edu is owned by a DIFFERENT tenant.
                 TenantEmailDomain otherRow = TenantEmailDomain.create(otherTenantId, "othertenant.edu", false);
 
-                com.fivucsas.identity.infrastructure.multitenancy.TenantContext.setCurrentTenant(MARMARA_TENANT_ID);
-                try {
-                    when(tenantRepository.findById(MARMARA_TENANT_ID)).thenReturn(Optional.of(marmara));
-                    when(tenantEmailDomainRepository.findByIdEmailDomainIgnoreCaseAndVerifiedTrue("othertenant.edu"))
-                        .thenReturn(Optional.of(otherRow));
-                    when(userRepository.existsByEmail(emailAddress)).thenReturn(false);
+                // Reach the enforcing tenant through the default catch-all; the
+                // other tenant's verified row must not satisfy Marmara's gate.
+                ReflectionTestUtils.setField(registerUserService, "defaultTenantSlug", "marmara");
+                when(tenantRepository.findBySlug("marmara")).thenReturn(Optional.of(marmara));
+                when(tenantEmailDomainRepository.findByIdEmailDomainIgnoreCaseAndVerifiedTrue("othertenant.edu"))
+                    .thenReturn(Optional.of(otherRow));
+                when(tenantRepository.findById(otherTenantId)).thenReturn(Optional.empty());
+                when(userRepository.existsByEmail(emailAddress)).thenReturn(false);
 
-                    assertThatThrownBy(() -> registerUserService.execute(registrationFor(emailAddress)))
-                        .isInstanceOf(com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException.class);
+                assertThatThrownBy(() -> registerUserService.execute(registrationFor(emailAddress)))
+                    .isInstanceOf(com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException.class);
 
-                    verify(userRepository, never()).save(any(User.class));
-                } finally {
-                    com.fivucsas.identity.infrastructure.multitenancy.TenantContext.clear();
-                }
+                verify(userRegistrationPort, never()).register(any());
             }
         }
 
@@ -721,7 +713,7 @@ class RegisterUserServiceTest {
                 .isInstanceOf(com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException.class);
 
             // Fail-closed BEFORE any persistence / token issuance / bcrypt hash.
-            verify(userRepository, never()).save(any(User.class));
+            verify(userRegistrationPort, never()).register(any());
             verify(tokenGenerator, never()).generateAccessToken(any());
             verify(passwordEncoder, never()).encode(any());
         }
@@ -745,9 +737,123 @@ class RegisterUserServiceTest {
             verify(tenantEmailDomainRepository).findByIdEmailDomainIgnoreCaseAndVerifiedTrue("unknown.edu.tr");
             verify(tenantRepository).findByLegacyDomainIgnoreCase("unknown.edu.tr");
             // And the user landed on the default tenant resolved via slug.
-            ArgumentCaptor<User> userCaptor = ArgumentCaptor.forClass(User.class);
-            verify(userRepository).save(userCaptor.capture());
-            assertThat(userCaptor.getValue().getTenant().getSlug()).isEqualTo("test-tenant");
+            ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
+            verify(userRegistrationPort).register(userCaptor.capture());
+            assertThat(userCaptor.getValue().tenantId()).isEqualTo(testTenant.getId());
+        }
+    }
+
+    /**
+     * K5 (issue #297) — anonymous self-registration must NOT trust the tenant a
+     * request asserts via {@code X-Tenant-ID} / {@code X-Tenant-Slug} / Host
+     * (recorded into {@link com.fivucsas.identity.infrastructure.multitenancy.TenantContext}
+     * by {@code TenantContextFilter}). The tenant comes from tenant-owned data
+     * only: a verified/legacy email-domain mapping, then the default catch-all,
+     * otherwise the registration is refused.
+     */
+    @Nested
+    @DisplayName("K5: request-asserted tenant is ignored on public registration")
+    class RequestAssertedTenantIgnored {
+
+        private static final UUID SPOOFED_TENANT_ID =
+            UUID.fromString("22222222-2222-2222-2222-222222222222");
+
+        @org.junit.jupiter.api.AfterEach
+        void clearTenantContext() {
+            com.fivucsas.identity.infrastructure.multitenancy.TenantContext.clear();
+        }
+
+        private RegisterUserCommand registrationFor(String emailAddress) {
+            return RegisterUserCommand.builder()
+                .email(emailAddress)
+                .password("Password123!")
+                .firstName("Eve")
+                .lastName("Attacker")
+                .ipAddress("10.0.0.66")
+                .userAgent("JUnit")
+                .build();
+        }
+
+        private void stubRegistrationCollaborators(String emailAddress) {
+            when(userRepository.existsByEmail(emailAddress)).thenReturn(false);
+            when(passwordEncoder.encode(anyString())).thenReturn(VALID_BCRYPT_HASH);
+                        when(tokenGenerator.generateAccessToken(emailAddress)).thenReturn("access-token");
+                    }
+
+        @Test
+        @DisplayName("spoofed X-Tenant-ID is ignored; unmatched domain lands on the default catch-all")
+        void spoofedTenantIdIgnoredAndDefaultTenantUsed() {
+            String emailAddress = "attacker@not-a-tenant.example";
+            com.fivucsas.identity.infrastructure.multitenancy.TenantContext
+                .setCurrentTenant(SPOOFED_TENANT_ID);
+            when(tenantEmailDomainRepository.findByIdEmailDomainIgnoreCaseAndVerifiedTrue("not-a-tenant.example"))
+                .thenReturn(Optional.empty());
+            when(tenantRepository.findByLegacyDomainIgnoreCase("not-a-tenant.example"))
+                .thenReturn(Optional.empty());
+            stubRegistrationCollaborators(emailAddress);
+
+            registerUserService.execute(registrationFor(emailAddress));
+
+            ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
+            verify(userRegistrationPort).register(userCaptor.capture());
+            assertThat(userCaptor.getValue().tenantId())
+                .isEqualTo(testTenant.getId())
+                .isNotEqualTo(SPOOFED_TENANT_ID);
+            // The asserted tenant id was never even looked up or used.
+            verify(tenantRepository, never()).findById(SPOOFED_TENANT_ID);
+            // The request's assertion is restored after the registration scope.
+            assertThat(com.fivucsas.identity.infrastructure.multitenancy.TenantContext
+                .getCurrentTenant()).isEqualTo(SPOOFED_TENANT_ID);
+        }
+
+        @Test
+        @DisplayName("spoofed X-Tenant-ID is ignored and registration is refused when nothing resolves")
+        void spoofedTenantIdIgnoredAndRefusedWhenNothingResolves() {
+            String emailAddress = "attacker@no-tenant.example";
+            com.fivucsas.identity.infrastructure.multitenancy.TenantContext
+                .setCurrentTenant(SPOOFED_TENANT_ID);
+            ReflectionTestUtils.setField(registerUserService, "defaultTenantSlug", "default");
+            when(userRepository.existsByEmail(emailAddress)).thenReturn(false);
+            when(tenantEmailDomainRepository.findByIdEmailDomainIgnoreCaseAndVerifiedTrue("no-tenant.example"))
+                .thenReturn(Optional.empty());
+            when(tenantRepository.findByLegacyDomainIgnoreCase("no-tenant.example"))
+                .thenReturn(Optional.empty());
+            when(tenantRepository.findBySlug("default")).thenReturn(Optional.empty());
+
+            assertThatThrownBy(() -> registerUserService.execute(registrationFor(emailAddress)))
+                .isInstanceOf(com.fivucsas.identity.domain.exception.EmailDomainNotAllowedException.class);
+
+            verify(tenantRepository, never()).findById(SPOOFED_TENANT_ID);
+            verify(userRegistrationPort, never()).register(any());
+        }
+
+        @Test
+        @DisplayName("a verified email-domain mapping still wins over an asserted foreign tenant")
+        void verifiedDomainWinsOverAssertedTenant() {
+            String emailAddress = "student@marun.edu.tr";
+            Tenant marmara = Tenant.builder()
+                .id(UUID.fromString("11111111-1111-1111-1111-111111111111"))
+                .name("Marmara University")
+                .slug("marmara")
+                .contactEmail("admin@marmara.edu.tr")
+                .status(TenantStatus.ACTIVE)
+                .build();
+            com.fivucsas.identity.infrastructure.multitenancy.TenantContext
+                .setCurrentTenant(SPOOFED_TENANT_ID);
+            when(tenantEmailDomainRepository.findByIdEmailDomainIgnoreCaseAndVerifiedTrue("marun.edu.tr"))
+                .thenReturn(Optional.of(TenantEmailDomain.create(marmara.getId(), "marun.edu.tr", false)));
+            when(tenantRepository.findById(marmara.getId())).thenReturn(Optional.of(marmara));
+            stubRegistrationCollaborators(emailAddress);
+
+            registerUserService.execute(registrationFor(emailAddress));
+
+            ArgumentCaptor<UserRegistrationPort.NewUserRegistration> userCaptor =
+                ArgumentCaptor.forClass(UserRegistrationPort.NewUserRegistration.class);
+            verify(userRegistrationPort).register(userCaptor.capture());
+            assertThat(userCaptor.getValue().tenantId()).isEqualTo(marmara.getId());
+            verify(tenantRepository, never()).findById(SPOOFED_TENANT_ID);
         }
     }
 }

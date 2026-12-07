@@ -95,8 +95,11 @@ public class ManageUserRoleService implements ManageUserRoleUseCase {
             throw new UserNotFoundException(command.getUserId());
         }
 
-        // Verify role exists
-        if (roleRepository.findById(roleId).isEmpty()) {
+        // Verify the ASSIGNMENT exists, not the live role: #242 gives Role a
+// @SQLRestriction, so findById returns empty for a soft-deleted role even
+// though a grant created before the delete-cleanup may still point at it. The
+// revoke endpoint must stay able to repair those legacy rows.
+        if (!userRoleRepository.existsByIdUserIdAndIdRoleId(userId, roleId)) {
             throw new RoleNotFoundException(command.getRoleId());
         }
 
@@ -137,7 +140,12 @@ public class ManageUserRoleService implements ManageUserRoleUseCase {
             throw new RoleNotFoundException(query.getRoleId());
         }
 
-        List<UserRole> userRoles = userRoleRepository.findByRoleIdWithUser(roleId);
+        // A role id can name a global (system) role held across tenants, so a scoped
+        // caller only sees the holders of its own tenant (null scope: ROOT, unrestricted).
+        UUID scope = query.getTenantScope();
+        List<UserRole> userRoles = scope == null
+                ? userRoleRepository.findByRoleIdWithUser(roleId)
+                : userRoleRepository.findByRoleIdWithUserInTenant(roleId, scope);
 
         return userRoles.stream()
                 .map(this::mapToUserRoleResponse)

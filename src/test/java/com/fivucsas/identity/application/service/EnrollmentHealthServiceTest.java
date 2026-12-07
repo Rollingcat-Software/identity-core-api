@@ -10,6 +10,8 @@ import com.fivucsas.identity.domain.model.auth.EnrollmentStatus;
 import com.fivucsas.identity.domain.repository.UserRepository;
 import com.fivucsas.identity.entity.User;
 import com.fivucsas.identity.entity.UserEnrollment;
+import com.fivucsas.identity.application.service.transaction.TrackingTransactionManager;
+import com.fivucsas.identity.application.service.transaction.TransactionRunner;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
@@ -49,12 +51,13 @@ class EnrollmentHealthServiceTest {
     @Mock private com.fivucsas.identity.repository.UserRepository userJpaRepository;
 
     private final UUID userId = UUID.randomUUID();
+    private final TrackingTransactionManager transactionManager = new TrackingTransactionManager();
 
     private EnrollmentHealthService service(boolean probeEnabled) {
         return new EnrollmentHealthService(
                 userEnrollmentRepository, userRepository, webAuthnCredentialRepository,
                 userDeviceRepository, nfcCardRepository, redisTemplate, biometricServicePort,
-                userJpaRepository,
+                new TransactionRunner(transactionManager), userJpaRepository,
                 /* crossMembershipNfcEnabled */ false,
                 /* enrollmentProbeEnabled   */ probeEnabled);
     }
@@ -64,10 +67,58 @@ class EnrollmentHealthServiceTest {
                 .firstName("A").lastName("B").build();
         when(userRepository.findById(userId)).thenReturn(Optional.of(user));
         UserEnrollment enrollment = UserEnrollment.builder()
+                .id(UUID.randomUUID())
                 .authMethodType(type)
                 .status(EnrollmentStatus.ENROLLED)
                 .build();
         when(userEnrollmentRepository.findAllByUserId(userId)).thenReturn(List.of(enrollment));
+        // Stale rows are re-read by id in the revoke transaction.
+        lenient().when(userEnrollmentRepository.findById(enrollment.getId())).thenReturn(Optional.of(enrollment));
+    }
+
+    // -- Connection use (#285) --------------------------------------------------
+
+    @Test
+    void validateEnrollments_WhenBiometricProbeRuns_ShouldHoldNoTransaction() {
+        givenUserWithEnrollment(AuthMethodType.FACE);
+        when(userJpaRepository.findTenantIdById(userId)).thenReturn(Optional.empty());
+        java.util.List<Integer> openDuringProbe = new java.util.ArrayList<>();
+        when(biometricServicePort.faceEnrollmentExists(userId, null)).thenAnswer(invocation -> {
+            openDuringProbe.add(transactionManager.openTransactions());
+            return Boolean.FALSE;
+        });
+
+        Map<AuthMethodType, Boolean> health = service(true).validateEnrollments(userId);
+
+        assertThat(health.get(AuthMethodType.FACE)).isFalse();
+        assertThat(openDuringProbe).containsExactly(0);
+        // read transaction, then the separate revoke transaction for the stale row
+        assertThat(transactionManager.events()).containsExactly("begin", "commit", "begin", "commit");
+        verify(userEnrollmentRepository).save(any(UserEnrollment.class));
+    }
+
+    @Test
+    void validateEnrollments_WhenCallerHoldsATransaction_ShouldReadInItsOwnIsolatedTransaction() {
+        when(userRepository.findById(userId)).thenReturn(Optional.of(User.builder().id(userId)
+                .email("u@marun.edu.tr").firstName("A").lastName("B").build()));
+        when(userJpaRepository.findTenantIdById(userId)).thenReturn(Optional.empty());
+        when(biometricServicePort.faceEnrollmentExists(userId, null)).thenReturn(Boolean.TRUE);
+        java.util.List<Integer> openDuringRead = new java.util.ArrayList<>();
+        when(userEnrollmentRepository.findAllByUserId(userId)).thenAnswer(invocation -> {
+            openDuringRead.add(transactionManager.openTransactions());
+            return List.of(UserEnrollment.builder().id(UUID.randomUUID())
+                    .authMethodType(AuthMethodType.FACE).status(EnrollmentStatus.ENROLLED).build());
+        });
+        EnrollmentHealthService service = service(true);
+
+        Map<AuthMethodType, Boolean> health = new TransactionRunner(transactionManager)
+                .inTransaction(effects -> service.validateEnrollments(userId));
+
+        assertThat(health.get(AuthMethodType.FACE)).isTrue();
+        // The read neither sees nor poisons the caller's uncommitted work: it runs in
+        // its own transaction on top of the caller's, as the former REQUIRES_NEW did.
+        assertThat(openDuringRead).containsExactly(2);
+        assertThat(transactionManager.events()).containsExactly("begin", "begin", "commit", "commit");
     }
 
     // -- VOICE -----------------------------------------------------------------
@@ -139,6 +190,56 @@ class EnrollmentHealthServiceTest {
 
         assertThat(health.get(AuthMethodType.FACE)).isFalse();
         verify(userEnrollmentRepository).save(any(UserEnrollment.class));
+    }
+
+    // -- FACE, tenant-less legacy template (issue #284) --------------------------
+
+    @Test
+    void validateEnrollments_WhenFaceTemplateStoredWithoutTenant_ShouldKeepFaceEnrolled() {
+        // An image enroll made before #284 stored the template with tenant_id NULL.
+        // bio's tenant-scoped probe cannot match a NULL row, but bio's 1:1 verify
+        // (find_by_user_id) is keyed on user_id only, so the template is usable.
+        givenUserWithEnrollment(AuthMethodType.FACE);
+        UUID tenantId = UUID.randomUUID();
+        when(userJpaRepository.findTenantIdById(userId)).thenReturn(Optional.of(tenantId));
+        when(biometricServicePort.faceEnrollmentExists(userId, tenantId.toString()))
+                .thenReturn(Boolean.FALSE);
+        when(biometricServicePort.faceEnrollmentExists(userId, null)).thenReturn(Boolean.TRUE);
+
+        Map<AuthMethodType, Boolean> health = service(true).validateEnrollments(userId);
+
+        assertThat(health.get(AuthMethodType.FACE)).isTrue();
+        verify(userEnrollmentRepository, never()).save(any(UserEnrollment.class));
+    }
+
+    @Test
+    void validateEnrollments_WhenNoFaceTemplateInAnyTenant_ShouldRevokeFace() {
+        givenUserWithEnrollment(AuthMethodType.FACE);
+        UUID tenantId = UUID.randomUUID();
+        when(userJpaRepository.findTenantIdById(userId)).thenReturn(Optional.of(tenantId));
+        when(biometricServicePort.faceEnrollmentExists(userId, tenantId.toString()))
+                .thenReturn(Boolean.FALSE);
+        when(biometricServicePort.faceEnrollmentExists(userId, null)).thenReturn(Boolean.FALSE);
+
+        Map<AuthMethodType, Boolean> health = service(true).validateEnrollments(userId);
+
+        assertThat(health.get(AuthMethodType.FACE)).isFalse();
+        verify(userEnrollmentRepository).save(any(UserEnrollment.class));
+    }
+
+    @Test
+    void validateEnrollments_WhenUnscopedFaceProbeUnknown_ShouldFailOpen() {
+        givenUserWithEnrollment(AuthMethodType.FACE);
+        UUID tenantId = UUID.randomUUID();
+        when(userJpaRepository.findTenantIdById(userId)).thenReturn(Optional.of(tenantId));
+        when(biometricServicePort.faceEnrollmentExists(userId, tenantId.toString()))
+                .thenReturn(Boolean.FALSE);
+        when(biometricServicePort.faceEnrollmentExists(userId, null)).thenReturn(null);
+
+        Map<AuthMethodType, Boolean> health = service(true).validateEnrollments(userId);
+
+        assertThat(health.get(AuthMethodType.FACE)).isTrue();
+        verify(userEnrollmentRepository, never()).save(any(UserEnrollment.class));
     }
 
     // -- Kill-switch -----------------------------------------------------------
