@@ -3,6 +3,7 @@ package com.fivucsas.identity.infrastructure.audit;
 import com.fivucsas.identity.entity.AuditLog;
 import com.fivucsas.identity.infrastructure.multitenancy.TenantContext;
 import com.fivucsas.identity.security.CustomUserDetails;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -35,6 +36,7 @@ import java.util.UUID;
 public class AuditLoggingAspect {
 
     private final AuditEventPublisher auditEventPublisher;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
 
     @AfterReturning(pointcut = "@annotation(audited)", returning = "result")
     public void logSuccess(JoinPoint joinPoint, Audited audited, Object result) {
@@ -151,13 +153,7 @@ public class AuditLoggingAspect {
     }
 
     private String getClientIp(HttpServletRequest request) {
-        if (request == null) return null;
-
-        String xff = request.getHeader("X-Forwarded-For");
-        if (xff != null && !xff.isEmpty()) {
-            return xff.split(",")[0].trim();
-        }
-        return request.getRemoteAddr();
+        return trustedProxyIpResolver.resolve(request);
     }
 
     private HttpServletRequest getHttpRequest() {

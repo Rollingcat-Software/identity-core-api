@@ -34,6 +34,180 @@
   `ManageUserRoleServiceRevokeTest` pins the revoke of a grant whose role is no
   longer loadable.
 
+### 2026-11-30 - X-Forwarded-For trusted only from the measured proxy network (security)
+
+- Every per-IP rate-limit bucket and audit record is keyed by
+  `security.TrustedProxyIpResolver` instead of the left-most `X-Forwarded-For` token.
+  The TCP peer must be in `app.security.trusted-proxies` before XFF is read at all; XFF
+  is then walked right-to-left and the first untrusted hop wins. A client can no longer
+  mint a fresh bucket per request (which had disabled the login and MFA-step limits).
+- Production defaults are aligned with the measured topology: the proxy network
+  `172.18.0.0/16` plus loopback, in both `docker-compose.prod.yml` and
+  `application-prod.yml`. Other containers on `backend` (`172.19.0.0/16`) are not
+  proxies and keep their XFF ignored. A wrong value fails closed (all clients share
+  Traefik's bucket).
+- A non-proxy peer that sends XFF is logged at WARN at most once per peer per hour
+  (bounded de-duplication map); the header content itself is never logged.
+- Tests: `TrustedProxyIpResolverTest`; all 14 `@WebMvcTest` slices import the real resolver
+  bean that `RateLimitFilter`/`RateLimitInterceptor` now require.
+
+
+### 2026-11-30 - K5: anonymous registration no longer trusts request-asserted tenant (security, #297)
+
+- `POST /api/v1/auth/register` is public, so `X-Tenant-ID`, `X-Tenant-Slug` and the
+  Host/subdomain — recorded into `TenantContext` by `TenantContextFilter` — are
+  caller-controlled. `RegisterUserService` used that asserted tenant as its FIRST
+  resolution branch, so anyone could create an account in any tenant that does not
+  enforce domain matching.
+- The asserted `TenantContext` is now ignored for the whole registration scope: the
+  registration runs inside `TenantFilterBypass.runWithoutTenantFilter(...)`, which
+  disables an already-enabled Hibernate `tenantFilter`, clears the context for the
+  repository calls and restores both (a raw `clear()` would leave a filter enabled by
+  an earlier call in the same Session scoping `countByTenantId`/`existsByEmail`).
+  The tenant is resolved only from tenant-owned data: a verified/legacy email-domain
+  mapping, then the operator-provisioned catch-all tenant, else the registration is
+  refused with `EmailDomainNotAllowedException`. Invitations remain token-bound on
+  `POST /api/v1/guests/accept` (the tenant is read off the invitation row), and OAuth
+  client-scoped sign-in carries its tenant on the verified client — neither path
+  calls this use case.
+- Catch-all provisioning: production has NO `default` tenant, so the catch-all is the
+  existing ACTIVE tenant with slug `fivucsas`. `app.default-tenant-slug` now reads
+  `APP_DEFAULT_TENANT_SLUG` (code and prod default `fivucsas`); the var is forwarded in
+  `docker-compose.prod.yml`'s explicit `environment:` block (an `env_file:`-only var
+  never reaches the container). `DefaultTenantSlugStartupCheck` logs a clear WARN at
+  startup when the configured slug is blank, missing or not ACTIVE — it never crashes
+  the boot. Behaviour change: the web app must NOT rely on `X-Tenant-ID` for signup.
+- Tests: `RegisterUserServiceTest` (spoofed tenant ignored; refusal when nothing
+  resolves; verified domain still wins), `RegisterDomainNotAllowedHttpSliceTest`
+  (no-Testcontainers HTTP slice: unmatched domain + missing catch-all → 422
+  `EMAIL_DOMAIN_NOT_ALLOWED` and `userRepository.save` never called),
+  `DefaultTenantSlugStartupCheckTest` (missing/blank/error cases warn without failing
+  startup) and `RegisterTenantSpoofingHttpIT` (HTTP: spoofed
+  `X-Tenant-ID`/`X-Tenant-Slug`/Host land in the default tenant; the Host case now sets
+  `serverName` so it actually exercises the host-spoof branch; invitation token is
+  accepted into its own tenant).
+### 2026-11-30 - Per-factor login lockout (defect K3, security)
+
+- The 5-attempt lockout counter was account-wide and ANY successful factor reset it. A caller who
+  knows the password could loop "fail FACE 4x -> submit the password (counter reset) -> fail FACE
+  again" and never trip a lock, so FACE attempts were unbounded.
+- Strikes and locks are now kept per `(user_id, auth_method)` in the new `login_factor_attempts`
+  table (`V90`). `LoginAccountStateGuard.recordFailedAttempt/recordSuccess` take the
+  `AuthMethodType`; a factor success clears only that factor's counter, and every counter is
+  cleared only when the whole MFA flow completes (`recordFlowCompleted`, called by the single-step
+  login mint and `VerifyMfaStepService.completeMfa`).
+- FACE therefore locks on its own 5th failure; a password success no longer buys more FACE
+  attempts, and a locked FACE does not block TOTP/OTP/PASSWORD. The legacy account-level
+  `users.locked_until` check is retained for existing/administrative locks; it is no longer derived
+  from factor failures.
+- Concurrency (review F1/F2): the strike counter is mutated by single atomic SQL statements — one
+  `INSERT … ON CONFLICT (user_id, auth_method) DO UPDATE SET failed_attempts =
+  login_factor_attempts.failed_attempts + 1` that also sets `locked_until` when the incremented
+  count reaches the threshold. Parallel FACE failures therefore each count (previously a lost
+  update could make 20 parallel attempts count as one) and concurrent first failures can no longer
+  collide on the primary key (previously a 500). Resets and the expired-lock clear are plain
+  conditional `UPDATE`s and cannot overwrite a concurrently recorded strike.
+- Password reset (review F3): clears ONLY the PASSWORD factor's strikes, not every factor — a
+  mailbox-controlled reset is no proof of FACE, so it must not release an active FACE lock. The
+  clear joins the reset transaction and rolls back with it.
+- Tests: `LoginAccountStateGuardTest` (4 FACE failures + password success -> FACE counter stays 4;
+  5th FACE failure locks FACE only; password reset keeps an active FACE lock; expired-lock clear;
+  flow completion clears all), `LoginFactorAttemptRepositoryQueryTest` (pins the atomic upsert /
+  conditional-update SQL shape) and `ResetPasswordServiceTest` (reset calls `recordPasswordReset`,
+  never `recordFlowCompleted`). ArchUnit `UserDomainBoundaryTest` baseline refrozen after the
+  legitimate line drift (no new class gained a `entity.User` dependency; the old
+  `LoginAccountStateGuard` violations were removed).
+
+### 2026-11-13 - Cross-tenant isolation of user-scoped enrollment endpoints (security)
+
+- A TENANT_ADMIN of tenant A could read `GET /api/v1/users/{id}/enrollments` of a tenant-B user
+  (with or without a forged `X-Tenant-ID`), and with a forged `X-Tenant-ID: <tenant B>` also read
+  `GET .../enrollments/health` and write `POST .../enrollments` and
+  `PUT .../enrollments/{methodType}/complete` (external cross-tenant run at `2a0d087`).
+- Root cause 1: `RbacPermissionEvaluator.hasPermission(targetId, type, perm)` ignored the target id,
+  and a TENANT_ADMIN holds every tenant-scoped permission implicitly. A non-null target id now must
+  sit in the caller's tenant: `User`/`user_settings` targets go through the new single guard
+  `RbacAuthorizationService.canAccessUser`, `Tenant` targets through `canAccessTenant`, and any other
+  target type is refused (fail closed). ROOT stays cross-tenant.
+- Root cause 2: `TenantContextFilter` was `@Order(1)`, which is after the Spring Security chain
+  (`SecurityProperties.DEFAULT_FILTER_ORDER`), so the client header overwrote the tenant that
+  `TenantBindFromAuthFilter` had bound from the token. It now runs before the chain
+  (`TenantContextFilter.ORDER`), so the token tenant wins for every non-ROOT caller; the bind filter
+  is registered only inside the security chain and logs user ids instead of emails.
+- Query-parameter selectors: `GET /api/v1/devices?userId=` and `POST /api/v1/devices?userId=` now
+  require `@rbac.canAccessUser(#userId)`. The `?tenantId=` selectors of devices, auth sessions,
+  guests and verification were already coerced to the caller's scope for non-ROOT callers.
+- Every other `@PreAuthorize` that names a user by id (biometric, OTP/TOTP, QR, WebAuthn,
+  user read/update/delete/change-password, user-role read/assign/revoke) now runs its admin branch
+  through `@rbac.canAccessUser`; the self branch (`isCurrentUser`) is unchanged.
+  `GET /api/v1/users/{id}/roles` had answered 200 to an admin of another tenant.
+  `POST /api/v1/guests/{guestUserId}/revoke` and `/extend` now also require
+  `@rbac.canAccessUser(#guestUserId)`.
+- `POST /api/v1/users/{id}/enrollments` wrote the caller-supplied `?tenantId=` into the new row, so a
+  member (self branch) or a same-tenant admin could tag a tenant-A user's enrollment with tenant B,
+  exposing that user to tenant B's admins. The row's tenant now always comes from the user's own
+  `tenant_id` (new `UserTenantPort`, read with the tenant filter off); `tenantId` is optional, must be
+  a tenant the caller may act in (403 otherwise) and must equal the user's tenant (400 otherwise).
+  Biometric score recording (`recordBiometricScores`) uses the same rule, so a ROOT switched to
+  another tenant no longer tags a row with the switched tenant.
+- `GET /api/v1/users/{userId}/roles/all/{roleId}` listed every holder of a global role across
+  tenants; non-ROOT callers now get only the holders in their own tenant scope
+  (`findByRoleIdWithUserInTenant`).
+- Tests: `UserEnrollmentTenantGuardSecurityTest`, `RbacPermissionEvaluatorTargetScopeTest`,
+  `TenantContextFilterOrderTest` (unit) and `CrossTenantEnrollmentHttpIT` (Testcontainers, full
+  HTTP stack with real JWTs, added to the CI executed-IT gate).
+- No tenant outlives a request on a pooled server thread. `TenantContextFilter` skips `/actuator`,
+  `/swagger`, `/v3/api-docs` and `/health`, but the security chain still runs there, so an
+  authenticated `GET /actuator/health` left the caller's tenant bound and the next anonymous request
+  on that thread (for example a public self-registration) ran in it. `TenantContextFilter` now clears
+  the context on entry, and `TenantBindFromAuthFilter` restores the tenant it found in its own
+  `finally` (`TenantContextThreadLeakTest`).
+- `startEnrollment` reads the existing row, and re-reads it after a unique-key race, with the tenant
+  filter off and refuses a row tagged with a tenant other than the user's own. A ROOT switched to
+  another tenant re-running an existing enrollment had missed the row and failed with a 500.
+- Resources named by their own id, not by a user id, were outside the user guard (PF-5 review):
+  - `DELETE /api/v1/webauthn/credentials/by-id/{id}` and `/credentials/{credentialId}` were open to any
+    authenticated caller of any tenant, a guest included, and also auto-revoked the victim's
+    FINGERPRINT or HARDWARE_KEY enrollment. Only the owner, or a caller holding `webauthn:delete`
+    whose tenant holds the owner (ROOT: any), may delete now.
+  - `DELETE /api/v1/devices/{deviceId}` let a tenant-A admin delete a tenant-B device by UUID.
+  - Both go through one new guard, `RbacAuthorizationService.canActOnUserOwnedResource(owner, permission)`
+    (owner, or permission plus `canAccessUser`). The service asks it about the row's owner before
+    deleting, and a refusal answers 404 like an unknown id, so the response does not reveal the id.
+  - `POST /api/v1/guests/{invitationId}/resend` now has the same tenant check as the pending-invitation
+    revoke (one shared `requireInvitationInScope`, 404 outside the caller's scope).
+  - `POST /api/v1/devices` refuses a `tenantId` other than the user's own tenant (400), so a ROOT can no
+    longer tag a tenant-Y user's device with tenant X.
+- The domain-layer `ResourceNotFoundException` is now mapped to 404; an unknown credential id had
+  answered 500. The mapping is global, not credential-only: `GuestLifecycleService` (unknown
+  invitation), `RevokeSessionService` (unknown session), `SwitchMembershipService` (unknown
+  membership), `IdentityLinkService` (unknown user, membership or identity), `ManageDeviceService` and
+  `WebAuthnCredentialService` all answer 404 where they used to answer 500.
+- `POST /api/v1/webauthn/register/verify` took the target user from the request body and stored the
+  credential with no owner or tenant check, so a tenant-A user could plant their own public key on a
+  tenant-B account with a challenge issued to themselves. It now goes through the same
+  `canActOnUserOwnedResource(user, "webauthn:register")` guard (403 otherwise), and
+  `POST /api/v1/webauthn/register/options/{userId}` binds the session to that user in Redis
+  (`webauthn:reg-user:{sessionId}`, same 5-minute TTL); verify refuses a session bound to anyone else
+  without consuming the challenge. A session from the self-service `/register-options` is not bound, so
+  it is accepted only by `/register`, as both clients already do.
+- Credential delete behaviour change: a caller who is neither the owner nor an admin holding
+  `webauthn:delete` in the owner's tenant now gets 404 where it used to get 204, a same-tenant member
+  included. Client check (web-app origin/main 6a1b3f1, client-apps origin/main 32085d75): the web-app
+  deletes and registers passkeys only for the signed-in user (`WebAuthnEnrollment` from the settings
+  and enrollment pages), and its admin `DevicesPage` deletes devices of the admin's own tenant (ROOT:
+  any), which the guard still allows. In the mobile client, `DevicesScreen` (not referenced by any
+  navigation on origin/main) removes devices from a per-user list, and passkey registration pairs
+  `/register/options/{userId}` with `/register/verify` for the same user.
+- An enrollment row tagged with a tenant other than its user's answers 409 instead of 500, and
+  `recordBiometricScores` reads the row with the tenant filter off, so a ROOT switched to another
+  tenant no longer re-starts an ENROLLED row and drops the scores.
+- `TenantRlsRegressionTest` is now `TenantRlsRegressionIT`, so the CI Testcontainers lane runs it (it
+  was skipped everywhere), and is in the executed-IT gate. Its teardown soft-deletes users (the V53
+  trigger refuses a hard DELETE) and its tenant slugs are unique per test.
+- Tests: `OwnedResourceTenantGuardSecurityTest` (real method security and services) and an
+  `OwnedResources` group in `CrossTenantEnrollmentHttpIT`.
+
 ### 2026-11-10 - Public device benchmark intake (Paper A)
 
 - New public, write-only `POST /api/v1/devbench/runs` stores one anonymous run of the
@@ -57,6 +231,66 @@
 - `TenantAuthMethodSecurityTest` exercises both endpoints through the real method-security wiring
   (own admin 200, other tenant's admin 403 with the use case never called, member 403, ROOT 200).
 - Sweep: no other `hasPermission(#tenantId, ...)` guard lacks the tenant check.
+
+### 2026-11-09 - Login no longer starves the connection pool (#285)
+
+- `AuthenticateUserService.execute` (POST `/api/v1/auth/login`) is no longer one
+  `@Transactional` method. It held a pooled connection while REQUIRES_NEW audit,
+  strike-counter and enrollment-health writes asked for a second one, and while the
+  enrollment probe called the biometric-processor over HTTP; about 20 concurrent logins
+  (the production pool size) deadlocked Hikari until its 30 s timeout. The login now runs
+  a first-factor transaction, then its audit rows (and on a wrong password the strike
+  counter in its own transaction), then the enrollment probe with no transaction, then a
+  completion transaction (MFA session or tokens), then the device upsert. A thread holds
+  at most one connection and none during HTTP.
+- New `application.service.transaction.TransactionRunner` / `DeferredEffects`: run work in
+  a transaction and run the side effects it queued (audit writes) after that transaction
+  ended. `afterCompletion` effects also run after a rollback, so failed-login audit rows
+  stay durable as with REQUIRES_NEW; `afterCommit` effects run only on commit.
+  When the work joins a caller's transaction, the effects are handed to that transaction
+  and run after it completes (`afterCommit` only if it commits).
+- `EnrollmentHealthService.validateEnrollments` no longer holds one REQUIRES_NEW
+  transaction across the biometric probe: it reads in its own short transaction (still
+  isolated from a caller's transaction, as before: it does not see the caller's
+  uncommitted writes and cannot mark it rollback-only), probes FACE / VOICE without a
+  transaction, and revokes stale rows in a separate short transaction. The login computes
+  it once instead of three times per request.
+- `LoginAccountStateGuard.recordFailedAttempt` writes its audit row after its own
+  transaction ended instead of nesting a second REQUIRES_NEW inside it.
+- Per-factor strikes (K3, #308) on the same budget: the PASSWORD factor lock is read
+  inside the first-factor transaction (`enforceFactorAllowed` with `DeferredEffects`; the
+  audit row and the clearing of an elapsed lock run after it ended), the PASSWORD factor's
+  strikes are cleared after that transaction committed, and every factor's strikes are
+  cleared after the completion transaction minted the tokens. None of them opens a second
+  connection while the login holds one.
+- `LoginFactorAttemptRepository.incrementAndLock`: a failure on a factor whose lock has
+  already elapsed restarts the count at 1 in the same statement. The next wrong attempt
+  after an expired lock can therefore never re-lock at once, even when the deferred
+  expired-lock clear did not run.
+- `spring.jpa.open-in-view: false`; `LoginOpenInViewConfig` re-registers Spring's
+  open-in-view interceptor for every path except `/api/v1/auth/login`, so other endpoints
+  (and the tenant-filter aspects that rely on a request-bound EntityManager outside
+  transactions) behave as before.
+- Behaviour change (PASSWORD Layer-1): the first-factor transaction commits before the
+  completion step, so once the password is verified its `last_login_at` update and
+  strike-counter reset survive any completion failure (`NEEDS_ENROLLMENT`, a refresh-token
+  insert failure, a rollback of the completion transaction); before, they were rolled back.
+- Behaviour change (identifier-first Layer-1, config-driven engine only): `/auth/login`
+  verifies no factor here, so it no longer resets the strike counter (before, it did on
+  the MFA-pending path, which let a bare `/auth/login` undo the strikes of failed
+  `/auth/mfa/step` guesses). The first verified factor resets it
+  (`LoginAccountStateGuard.recordSuccess`). `last_login_at` is recorded in the completion
+  transaction with the MFA session, so a login that ends with no verified factor changes
+  nothing on the user row.
+- CI: `LoginConnectionPoolIT` is added to the "ITs actually executed" assertion, so a
+  rename or gate change cannot skip it silently.
+- Scope: `/auth/mfa/step`, `/auth/login/begin` and the `/login/preflight` audit write
+  still hold a connection across REQUIRES_NEW writes or biometric HTTP; #285 stays open
+  until they are split the same way.
+- New `LoginConnectionPoolIT` (pool of 2, 6 concurrent logins over HTTP, password-only and
+  PASSWORD then FACE flows, plus a check that no transaction, EntityManager or JDBC
+  connection is bound during the biometric probe); it fails on the previous code with
+  Hikari connection timeouts.
 
 ### 2026-11-04 - Deploys pulled by the mordecai deployer; Hetzner deploy workflow removed
 

@@ -85,9 +85,10 @@ app:
       allow-hs512: true
       issuer: ""
   # Self-registration catch-all for the integration suite. RegisterUserService
-  # resolves a registrant's tenant by (1) TenantContext, (2) verified email-domain
-  # match, (3) legacy tenants.domain, then (4) the `app.default-tenant-slug`
-  # catch-all tenant. The integration tests register `@fivucsas.com` accounts with
+  # resolves a registrant's tenant by (1) a verified email-domain match,
+  # (2) the legacy tenants.domain column, then (3) the `app.default-tenant-slug`
+  # catch-all tenant. The request-asserted TenantContext is deliberately ignored
+  # (K5 / #297: X-Tenant-ID / X-Tenant-Slug / Host are caller-controlled). The integration tests register `@fivucsas.com` accounts with
   # NO tenant context and NO seeded email-domain row, so they previously fell
   # through every branch and got HTTP 422 EmailDomainNotAllowed.
   #
