@@ -20,6 +20,7 @@ import com.fivucsas.identity.infrastructure.webauthn.WebAuthnService;
 import com.fivucsas.identity.infrastructure.webauthn.WebAuthnUserHandle;
 import com.fivucsas.identity.security.RbacAuthorizationService;
 import com.fivucsas.identity.security.TenantScopeResolver;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import com.fivucsas.identity.service.RefreshTokenService;
 import jakarta.servlet.http.HttpServletRequest;
 import io.swagger.v3.oas.annotations.Operation;
@@ -67,6 +68,7 @@ public class DeviceController {
     private final RefreshTokenService refreshTokenService;
     private final UsernamelessLoginFlowService usernamelessLoginFlowService;
     private final RbacAuthorizationService rbac;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
 
     // --- /api/v1/devices endpoints ---
 
@@ -722,11 +724,7 @@ public class DeviceController {
         return ResponseEntity.ok(updated);
     }
 
-    private static String clientIp(HttpServletRequest request) {
-        String xff = request.getHeader("X-Forwarded-For");
-        if (xff != null && !xff.isBlank()) {
-            return xff.split(",")[0].trim();
-        }
-        return request.getRemoteAddr();
+    private String clientIp(HttpServletRequest request) {
+        return trustedProxyIpResolver.resolve(request);
     }
 }

@@ -8,6 +8,7 @@ import com.fivucsas.identity.entity.User;
 import com.fivucsas.identity.exception.RateLimitExceededException;
 import com.fivucsas.identity.security.RateLimitService;
 import com.fivucsas.identity.security.RbacAuthorizationService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
@@ -45,6 +46,7 @@ public class UserDataExportController {
     private final RbacAuthorizationService rbacService;
     private final RateLimitService rateLimitService;
     private final AuditLogPort auditLogPort;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
 
     @GetMapping("/{id}/export")
     @Operation(summary = "Export a user's personal data (GDPR Art. 20 / KVKK)",
@@ -124,10 +126,6 @@ public class UserDataExportController {
     }
 
     private String getClientIp(HttpServletRequest request) {
-        String xff = request.getHeader("X-Forwarded-For");
-        if (xff != null && !xff.isEmpty()) {
-            return xff.split(",")[0].trim();
-        }
-        return request.getRemoteAddr();
+        return trustedProxyIpResolver.resolve(request);
     }
 }

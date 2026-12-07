@@ -10,6 +10,7 @@ import com.fivucsas.identity.entity.NfcCard;
 import com.fivucsas.identity.entity.User;
 import com.fivucsas.identity.infrastructure.adapter.BiometricProcessorClient;
 import com.fivucsas.identity.security.CustomUserDetails;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
@@ -42,6 +43,7 @@ public class NfcController {
     private final BiometricProcessorClient biometricProcessorClient;
     private final BiometricServicePort biometricServicePort;
     private final AuditLogPort auditLogPort;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
 
     @PostMapping("/enroll")
     @Operation(summary = "Enroll an NFC card for a user")
@@ -590,14 +592,7 @@ public class NfcController {
         return cud.getUserId() != null ? cud.getUserId().toString() : null;
     }
 
-    private static String clientIp(HttpServletRequest request) {
-        if (request == null) {
-            return null;
-        }
-        String xfHeader = request.getHeader("X-Forwarded-For");
-        if (xfHeader == null || xfHeader.isEmpty() || "unknown".equalsIgnoreCase(xfHeader)) {
-            return request.getRemoteAddr();
-        }
-        return xfHeader.split(",")[0].trim();
+    private String clientIp(HttpServletRequest request) {
+        return trustedProxyIpResolver.resolve(request);
     }
 }
