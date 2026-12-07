@@ -923,7 +923,7 @@ class VerifyMfaStepServiceTest {
             assertThat(session.getCompletedMethods()).containsExactly("PASSWORD");
             assertThat(session.getExpiresAt()).isEqualTo(expiryBefore);
             assertThat(session.isCompleted()).isFalse();
-            verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any());
+            verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any(), any());
             verify(auditLogPort, never()).logMfaStepFailed(any(), any(), any(), any(), any());
             verify(mfaSessionRepository, never()).save(any());
             verify(bio, never()).verifyEmbedding(any(), any(), any());
@@ -940,7 +940,7 @@ class VerifyMfaStepServiceTest {
             ArgumentCaptor<List<String>> amr = ArgumentCaptor.forClass(List.class);
             verify(tokenGenerator).generateAccessToken(anyString(), amr.capture());
             assertThat(amr.getValue()).containsExactly("pwd", "face");
-            verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any());
+            verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any(), any());
             verify(auditLogPort).logSecurityEvent(eq(userId.toString()), eq("FACE_IMAGE_REQUIRED"), any(), anyString());
         }
 
@@ -1103,7 +1103,7 @@ class VerifyMfaStepServiceTest {
 
             assertThat(second.body()).containsEntry("status", "FAILED");
             assertThat(session.getCompletedMethods()).containsExactly("PASSWORD");
-            verify(loginAccountStateGuard, times(1)).recordFailedAttempt(eq(userId), any(), eq(CLIENT_IP));
+            verify(loginAccountStateGuard, times(1)).recordFailedAttempt(eq(userId), any(), any(), eq(CLIENT_IP));
         }
     }
 }

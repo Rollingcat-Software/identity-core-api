@@ -2,6 +2,7 @@ package com.fivucsas.identity.config;
 
 import com.fivucsas.identity.exception.RateLimitExceededException;
 import com.fivucsas.identity.security.RateLimitService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
@@ -29,6 +30,7 @@ import org.springframework.web.servlet.HandlerInterceptor;
 public class RateLimitInterceptor implements HandlerInterceptor {
 
     private final RateLimitService rateLimitService;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
 
     @Override
     public boolean preHandle(
@@ -118,10 +120,6 @@ public class RateLimitInterceptor implements HandlerInterceptor {
     }
 
     private String getClientIP(HttpServletRequest request) {
-        String xfHeader = request.getHeader("X-Forwarded-For");
-        if (xfHeader == null) {
-            return request.getRemoteAddr();
-        }
-        return xfHeader.split(",")[0];
+        return trustedProxyIpResolver.resolve(request);
     }
 }

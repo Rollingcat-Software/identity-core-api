@@ -18,6 +18,15 @@ spring:
   application:
     name: identity-core-api
 
+  jpa:
+    # Spring Boot's own open-in-view interceptor is OFF. LoginOpenInViewConfig
+    # registers the same interceptor for every path EXCEPT POST /auth/login, so all
+    # other endpoints keep the request-bound EntityManager they were built on, while
+    # a login holds a pooled connection only inside its own short transactions
+    # (identity-core-api #285: open-in-view kept the first connection for the whole
+    # request and starved the pool at about 20 concurrent logins).
+    open-in-view: false
+
 # GDPR Art. 17 / KVKK right-to-erasure. Permanently purges users soft-deleted more
 # than 30 days ago. DISABLED by default — operator must validate via
 # `DELETE /api/v1/admin/purge/dry-run` before flipping to true per environment.
@@ -266,6 +275,13 @@ app:
       # during validation regardless of allow-hs512. Empty by default;
       # application-prod.yml revokes the leaked hs-2026-04 kid.
       revoked-kids: ${APP_SECURITY_JWT_REVOKED_KIDS:}
+    # K4 (2026-11-30) — X-Forwarded-For is honored ONLY when the TCP peer
+    # (remoteAddr) is one of these trusted proxies; then the right-most
+    # untrusted hop is the client. Comma-separated CIDRs. Safe default is
+    # loopback only; production sets the Docker bridge pool in
+    # application-prod.yml / docker-compose.prod.yml. Invalid entries are
+    # logged and skipped at startup.
+    trusted-proxies: ${APP_SECURITY_TRUSTED_PROXIES:127.0.0.1/32,::1/128}
     # INVESTIGATION_MASTER_2026-05-07 §"user constraints":
     # cap on active devices a single user may register. WebAuthn allowList
     # bloat (the per-user list of credentialIds the browser must include in

@@ -35,6 +35,7 @@ import com.fivucsas.identity.domain.exception.OtpAttemptsExhaustedException;
 import com.fivucsas.identity.domain.exception.UserNotFoundException;
 import com.fivucsas.identity.security.RateLimitService;
 import com.fivucsas.identity.security.TotpSecretCipher;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -93,6 +94,7 @@ public class AuthController {
     private final SmsService smsService;
     private final PasswordEncoder passwordEncoder;
     private final RateLimitService rateLimitService;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
     private final AuthFlowRepositoryPort authFlowRepository;
     private final TotpService totpService;
     private final BiometricServicePort biometricService;
@@ -1487,11 +1489,7 @@ public class AuthController {
     // Utility methods
 
     private String getClientIP(HttpServletRequest request) {
-        String xfHeader = request.getHeader("X-Forwarded-For");
-        if (xfHeader == null || xfHeader.isEmpty() || "unknown".equalsIgnoreCase(xfHeader)) {
-            return request.getRemoteAddr();
-        }
-        return xfHeader.split(",")[0].trim();
+        return trustedProxyIpResolver.resolve(request);
     }
 
     private String getUserAgent(HttpServletRequest request) {

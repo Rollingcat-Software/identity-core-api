@@ -10,6 +10,7 @@ import com.fivucsas.identity.entity.User;
 import com.fivucsas.identity.domain.repository.UserRepository;
 import com.fivucsas.identity.repository.MfaSessionRepository;
 import com.fivucsas.identity.security.RateLimitService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -60,6 +61,7 @@ public class OAuth2Controller {
     private final UserRepository userRepository;
     private final AuditLogPort auditLogPort;
     private final RateLimitService rateLimitService;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
 
     @Value("${app.hosted-login-url:https://verify.fivucsas.com/login}")
     private String hostedLoginUrl;
@@ -418,18 +420,12 @@ public class OAuth2Controller {
     }
 
     /**
-     * Resolve the request's actor IP, honoring an upstream X-Forwarded-For
-     * proxy header (Traefik in prod). Mirrors the helper in
-     * {@code RateLimitInterceptor} — kept local to avoid widening the
-     * interceptor's API surface for an unrelated callsite.
+     * Resolve the request's actor IP through the shared
+     * {@link TrustedProxyIpResolver} (K4): XFF is honored only from a
+     * configured trusted proxy, and then the right-most untrusted hop is used.
      */
     private String getClientIP(HttpServletRequest request) {
-        if (request == null) return null;
-        String xfHeader = request.getHeader("X-Forwarded-For");
-        if (xfHeader == null || xfHeader.isBlank()) {
-            return request.getRemoteAddr();
-        }
-        return xfHeader.split(",")[0].trim();
+        return trustedProxyIpResolver.resolve(request);
     }
 
     /**
