@@ -181,6 +181,11 @@ public class VerifyMfaStepService {
             return VerifyMfaStepResponse.badRequest("Unknown auth method: " + req.method());
         }
 
+        // SECURITY (defect K3): enforce the per-FACTOR lock. A locked FACE must
+        // not block TOTP/OTP, and a success on another factor must not clear it.
+        loginAccountStateGuard.enforceFactorAllowed(
+                user.getId(), methodType, user.getEmail(), req.clientIp());
+
         VerifyMfaStepHandler handler = handlers.get(methodType);
         if (handler == null) {
             return VerifyMfaStepResponse.badRequest("No handler registered for: " + methodType);
@@ -350,7 +355,10 @@ public class VerifyMfaStepService {
             // MAX_FAILED_ATTEMPTS. We do NOT throw here (returning the structured
             // failure below) so the increment/lock commits; the lock is enforced on
             // the NEXT attempt via enforceLoginAllowed (avoids a rollback-on-throw).
-            loginAccountStateGuard.recordFailedAttempt(user.getId(), user.getEmail(), req.clientIp());
+            // SECURITY (defect K3): the strike is scoped to THIS method, so a
+            // successful password/other factor can no longer reset FACE's counter.
+            loginAccountStateGuard.recordFailedAttempt(
+                    user.getId(), methodType, user.getEmail(), req.clientIp());
             // Edge case #5: include currentStep + expectedMethod + completedMethods so
             // clients can render "retry or switch method" UX without a separate GET.
             return VerifyMfaStepResponse.failed(
@@ -362,8 +370,9 @@ public class VerifyMfaStepService {
         }
 
         // Step verified — advance session.
-        // Reset the per-account strike counter on a successful factor (path-independent).
-        loginAccountStateGuard.recordSuccess(user.getId());
+        // SECURITY (defect K3): reset ONLY this factor's strikes; the other
+        // factors' counters stay until the whole flow completes.
+        loginAccountStateGuard.recordSuccess(user.getId(), methodType);
         // Sliding TTL: a verified step earns more time so a long multi-factor
         // flow (notably a FACE step) doesn't expire the session out from under
         // the user. Capped at MFA_SESSION_MAX_TTL from creation so an abandoned
@@ -438,6 +447,11 @@ public class VerifyMfaStepService {
     private VerifyMfaStepResponse completeMfa(MfaSession session, User user, VerifyMfaStepRequest req) {
         session.complete();
         mfaSessionRepository.save(session);
+
+        // SECURITY (defect K3): the WHOLE MFA flow is now complete — the only
+        // point that clears every factor's strike counter. The id comes from the
+        // session so this new call does not add another entity.User dependency.
+        loginAccountStateGuard.recordFlowCompleted(session.getUserId());
 
         // RFC 8176 amr: resolved through the shared AmrMapping so this N-step
         // completion and the single-step mint (AuthenticateUserService) emit an

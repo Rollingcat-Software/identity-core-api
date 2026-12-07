@@ -2,6 +2,7 @@ package com.fivucsas.identity.config;
 
 import com.fivucsas.identity.exception.RateLimitExceededException;
 import com.fivucsas.identity.security.RateLimitService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.BeforeEach;
@@ -32,7 +33,8 @@ class RateLimitInterceptorMfaStepTest {
     @BeforeEach
     void setUp() {
         rateLimitService = new RateLimitService();
-        interceptor = new RateLimitInterceptor(rateLimitService);
+        interceptor = new RateLimitInterceptor(
+                rateLimitService, new TrustedProxyIpResolver("127.0.0.1/32,::1/128"));
     }
 
     @Test
@@ -83,6 +85,58 @@ class RateLimitInterceptorMfaStepTest {
         HttpServletRequest reqB = mockRequest("/api/v1/auth/mfa/step", "10.0.0.4");
         boolean allowedB = interceptor.preHandle(reqB, new MockHttpServletResponse(), new Object());
         assertThat(allowedB).isTrue();
+    }
+
+    @Test
+    @DisplayName("K4: spoofed X-Forwarded-For from an untrusted peer maps to the same bucket")
+    void mfaStep_SpoofedXffFromUntrustedPeer_SharesBucket() throws Exception {
+        // The peer is NOT a trusted proxy, so XFF must be ignored. Each request
+        // carries a different spoofed XFF; the 31st must still be blocked.
+        for (int i = 0; i < 31; i++) {
+            MockHttpServletRequest req = new MockHttpServletRequest();
+            req.setRequestURI("/api/v1/auth/mfa/step");
+            req.setRemoteAddr("203.0.113.50");
+            req.addHeader("X-Forwarded-For", "198.51.100." + i);
+            if (i < 30) {
+                assertThat(interceptor.preHandle(req, new MockHttpServletResponse(), new Object())).isTrue();
+            } else {
+                assertThatThrownBy(() -> interceptor.preHandle(req, new MockHttpServletResponse(), new Object()))
+                        .isInstanceOf(RateLimitExceededException.class);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("K4: from a trusted proxy the right-most XFF hop selects the bucket")
+    void mfaStep_TrustedProxy_UsesRightMostUntrustedHop() throws Exception {
+        RateLimitService service = new RateLimitService();
+        RateLimitInterceptor proxied = new RateLimitInterceptor(
+                service, new TrustedProxyIpResolver("172.18.0.0/16"));
+
+        // Distinct real clients behind the same Traefik peer must get separate buckets.
+        for (String client : new String[] {"198.51.100.1", "198.51.100.2"}) {
+            MockHttpServletRequest req = new MockHttpServletRequest();
+            req.setRequestURI("/api/v1/auth/mfa/step");
+            req.setRemoteAddr("172.18.0.2");
+            // Client-controlled prefix + the hop Traefik appended.
+            req.addHeader("X-Forwarded-For", "10.9.9.9, " + client);
+            assertThat(proxied.preHandle(req, new MockHttpServletResponse(), new Object())).isTrue();
+        }
+
+        // The real client exhausting its bucket is not rescued by a spoofed prefix.
+        for (int i = 0; i < 30; i++) {
+            MockHttpServletRequest req = new MockHttpServletRequest();
+            req.setRequestURI("/api/v1/auth/mfa/step");
+            req.setRemoteAddr("172.18.0.2");
+            req.addHeader("X-Forwarded-For", "203.0.113." + i + ", 198.51.100.3");
+            proxied.preHandle(req, new MockHttpServletResponse(), new Object());
+        }
+        MockHttpServletRequest blocked = new MockHttpServletRequest();
+        blocked.setRequestURI("/api/v1/auth/mfa/step");
+        blocked.setRemoteAddr("172.18.0.2");
+        blocked.addHeader("X-Forwarded-For", "203.0.113.200, 198.51.100.3");
+        assertThatThrownBy(() -> proxied.preHandle(blocked, new MockHttpServletResponse(), new Object()))
+                .isInstanceOf(RateLimitExceededException.class);
     }
 
     private HttpServletRequest mockRequest(String uri, String remoteAddr) {
