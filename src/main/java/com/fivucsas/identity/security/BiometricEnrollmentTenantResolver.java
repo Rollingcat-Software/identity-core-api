@@ -68,7 +68,7 @@ public class BiometricEnrollmentTenantResolver {
         if (requestedTenantId != null && !requestedTenantId.isBlank()
                 && !requestedTenantId.trim().equalsIgnoreCase(String.valueOf(tenantId))) {
             log.warn("Ignoring tenant_id {} on biometric enroll for user {}: the user's tenant is {}",
-                    requestedTenantId, subjectUserId, tenantId);
+                    sanitizeForLog(requestedTenantId), subjectUserId, tenantId);
         }
         return tenantId;
     }
@@ -122,5 +122,11 @@ public class BiometricEnrollmentTenantResolver {
 
     /** The enrolled user as seen without the tenant filter. */
     private record Subject(boolean exists, UUID tenantId) {
+    }
+
+    /** A client-supplied value must not forge log lines: drop control characters, cap the length. */
+    private static String sanitizeForLog(String value) {
+        String clean = value.replaceAll("\\p{Cntrl}", "_");
+        return clean.length() > 64 ? clean.substring(0, 64) + "..." : clean;
     }
 }
