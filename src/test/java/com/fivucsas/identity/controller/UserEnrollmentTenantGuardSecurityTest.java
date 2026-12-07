@@ -120,7 +120,8 @@ class UserEnrollmentTenantGuardSecurityTest {
                     mock(BiometricServicePort.class),
                     rbac,
                     health,
-                    mock(TenantScopeResolver.class));
+                    mock(TenantScopeResolver.class),
+                    mock(com.fivucsas.identity.security.BiometricEnrollmentTenantResolver.class));
         }
     }
 
