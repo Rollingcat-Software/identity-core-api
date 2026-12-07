@@ -5,6 +5,7 @@ import com.fivucsas.identity.application.dto.command.ApproveLoginDecideRequest;
 import com.fivucsas.identity.domain.exception.UnauthorizedException;
 import com.fivucsas.identity.infrastructure.approvelogin.ApproveLoginService;
 import com.fivucsas.identity.security.RbacAuthorizationService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
@@ -41,6 +42,7 @@ public class ApproveLoginController {
 
     private final ApproveLoginService approveLoginService;
     private final RbacAuthorizationService rbacService;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
 
     @PostMapping("/api/v1/auth/approve-login/session")
     @Operation(summary = "Start a number-matching approve-login session for an account (anonymous)")
@@ -87,11 +89,7 @@ public class ApproveLoginController {
         return ResponseEntity.ok(result);
     }
 
-    private static String clientIp(HttpServletRequest request) {
-        String xff = request.getHeader("X-Forwarded-For");
-        if (xff != null && !xff.isBlank()) {
-            return xff.split(",")[0].trim();
-        }
-        return request.getRemoteAddr();
+    private String clientIp(HttpServletRequest request) {
+        return trustedProxyIpResolver.resolve(request);
     }
 }

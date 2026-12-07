@@ -151,11 +151,14 @@ jobs:
         run: |
           scripts/ci/assert-its-executed.sh target/surefire-reports \
             CrossTenantIsolationIT \
+            CrossTenantEnrollmentHttpIT \
+            TenantRlsRegressionIT \
             TenantSwitcherIsolationIT \
             IdentityBiometricConsentIT \
             IdentityBackfillIT \
             RoleUnificationBackfillIT \
-            BiometricEnrollmentTenantResolverIT
+            BiometricEnrollmentTenantResolverIT \
+            LoginConnectionPoolIT
 
       - name: Upload surefire reports on failure
         if: failure()
