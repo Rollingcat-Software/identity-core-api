@@ -143,7 +143,7 @@ class RegisterTenantSpoofingHttpIT {
         mvc.perform(post("/api/v1/guests/accept")
                         .header("X-Tenant-Slug", "some-other-tenant")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"token\":\"" + token + "\",\"firstName\":\"K5\","
+                        .content("{\"token\":\"" + token + "\",\"firstName\":\"Kay\","
                                 + "\"lastName\":\"Invitee\",\"password\":\"Password123!\"}"))
                 .andExpect(status().isCreated());
 
@@ -152,7 +152,7 @@ class RegisterTenantSpoofingHttpIT {
 
     private String registerBody(String email) {
         return "{\"email\":\"" + email + "\",\"password\":\"Password123!\","
-                + "\"firstName\":\"K5\",\"lastName\":\"Spoof\"}";
+                + "\"firstName\":\"Kay\",\"lastName\":\"Spoof\"}";
     }
 
     private UUID tenantOf(String email) {
