@@ -1365,7 +1365,7 @@ class AuthenticateUserServiceTest {
             assertThat(user.getLastLoginAt()).isNull();
             verify(userRepository, never()).save(any());
             verify(auditLogPort).logAuthenticationFailed(
-                    "test@example.com", "192.168.1.1", "identifier_first_no_factor_verified");
+                    "test@example.com", "192.168.1.1", "auth_flow_evaluation_failed");
         }
 
         @Test

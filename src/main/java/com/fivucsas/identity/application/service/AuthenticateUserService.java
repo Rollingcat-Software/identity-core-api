@@ -253,9 +253,14 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         // engine is OFF by default. When OFF for this tenant we resolve NO
         // Layer-1 methods → layer1IsPassword=true → the hard password gate +
         // legacy step-2/["PASSWORD"] flow run EXACTLY as before.
-        Optional<AuthFlow> defaultLoginFlow = findDefaultLoginFlow(user, command, effects);
+        FlowLookup flowLookup = findDefaultLoginFlow(user);
+        Optional<AuthFlow> defaultLoginFlow = flowLookup.flow();
         boolean configDriven = user.getTenant() != null
                 && configDrivenLoginPolicy.isEnabledFor(user.getTenant().getId());
+        if (configDriven && flowLookup.failure() != null) {
+            // Y1: the config-driven engine cannot pick Layer-1 without the flow.
+            throw failFlowEvaluationClosed(command, user.getId(), effects, flowLookup.failure());
+        }
         Set<AuthMethodType> layer1Methods = configDriven
                 ? resolveLayer1Methods(user, defaultLoginFlow)
                 : Set.of();
@@ -358,7 +363,10 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
 
         UserResponse userResponse = com.fivucsas.identity.application.mapper.UserResponseMapper.toResponse(user);
         return new VerifiedFirstFactor(user, resolvedUserId, layer1IsPassword, layer1Methods, userResponse,
-                defaultLoginFlow.isPresent());
+                // A failed lookup counts as "has a flow": completeLogin repeats it after
+                // the password was verified and fails closed there (Y1), instead of
+                // reading the failure as "no flow configured" (single-factor mint).
+                defaultLoginFlow.isPresent() || flowLookup.failure() != null);
     }
 
     /**
@@ -672,18 +680,20 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
      * tenant has no default flow, or the lookup fails (the caller then falls back to
      * the legacy PASSWORD login, as before).
      */
-    private Optional<AuthFlow> findDefaultLoginFlow(User user, AuthenticateUserCommand command,
-                                                    DeferredEffects effects) {
+    /** Result of the default-flow lookup; {@code failure} is set when the lookup itself threw. */
+    private record FlowLookup(Optional<AuthFlow> flow, Exception failure) {
+    }
+
+    private FlowLookup findDefaultLoginFlow(User user) {
         if (user.getTenant() == null) {
-            return Optional.empty();
+            return new FlowLookup(Optional.empty(), null);
         }
         try {
-            return authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
-                    user.getTenant().getId(), OperationType.APP_LOGIN);
+            return new FlowLookup(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    user.getTenant().getId(), OperationType.APP_LOGIN), null);
         } catch (Exception e) {
-            // Y1: an unreadable flow must not read as "no flow configured", which
-            // would mint a single-factor session for a multi-step tenant.
-            throw failFlowEvaluationClosed(command, user.getId(), effects, e);
+            log.warn("Failed to check tenant auth flow for user {}: {}", user.getId(), e.getMessage(), e);
+            return new FlowLookup(Optional.empty(), e);
         }
     }
 
