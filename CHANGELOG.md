@@ -231,6 +231,49 @@
   biometric-processor change). Until that bio change ships, the backfill in the #284 PR is the only
   way to make those users findable by `/biometric/search`.
 
+### 2026-11-09 - Public client meta reports whether a redirect_uri is registered
+
+- `GET /oauth2/clients/{clientId}/public` takes an optional `redirect_uri` and then
+  returns `redirect_uri_allowed` (`OAuth2Client.isRedirectUriAllowed`, the same check
+  `/authorize` uses). Without the parameter the response is unchanged. The hosted login
+  page (web-app `fix/hosted-login-mobile-return`) uses it so Cancel and its OAuth error
+  redirect go only to a registered URI (RFC 6749 section 4.1.2.1). The answer only says
+  whether a URI is registered for a client, which `/authorize` already reveals.
+
+### 2026-11-09 - OAuth2 code exchange persists the refresh token it returns
+
+- `OAuth2Service` is `@Transactional(readOnly = true)` at class level and the
+  `exchangeCode` overloads had no method-level transaction, so the
+  `authorization_code` exchange ran read-only. The refresh token minted inside it was
+  saved into a transaction that never flushes: the client received a wire token whose
+  row never existed. Every later `refresh_token` grant failed with "Refresh token not
+  found or has been revoked" and the mobile app was sent back to sign-in once its
+  access token expired. Production evidence: `refresh_tokens` holds no row with a
+  `client_id` at all, and family `eec7942c-...` logged for the 2026-11-03 22:02:49
+  exchange for `fivucsas-mobile` does not exist. The `exchangeCode` overloads are now
+  write transactions; `OAuth2ServiceTransactionBoundaryTest` pins the resolved attribute.
+- `OAuth2RefreshTokenPersistenceIntegrationTest` (real PostgreSQL via Testcontainers, real
+  Redis) runs the whole path: mint a PKCE code, exchange it, then refresh with the returned
+  `refresh_token`. Without the fix it fails with 0 `refresh_tokens` rows for the user; with
+  it the row exists and the refresh grant rotates the token.
+
+### 2026-11-09 - FACE step failures are audited with their real cause
+
+- A FACE step that reached the verifier and got `verified=false` was audited as
+  `missing_face_image` whenever the client sent an embedding instead of an image (the
+  reason was guessed from the request payload, which has no `image` key on the embedding
+  path). Seen on production on 2026-11-09 08:22:13. `MfaStepResult` now carries an
+  optional handler-reported reason (`MfaStepResult.fail(String)`), the FACE handler
+  reports `face_mismatch`, `face_spoof_detected`, `face_verifier_no_verdict` or
+  `missing_face_image` (constants in `MfaFailureReasons`), and `VerifyMfaStepService`
+  audits that reason. Its payload-based fallback no longer calls an embedding submission
+  "missing image".
+- `MfaFailureReasons` is now the single definition of every MFA audit reason (20
+  constants). `VerifyMfaStepService.resolveFailureReason` and the legacy
+  `AuthController.resolveFailureReason` use the constants instead of string literals, so
+  the values are unchanged. Tests use the constants; `MfaFailureReasonsTest` is the one
+  place that pins the wire values (they are queried in the audit log by name).
+
 ### 2026-11-09 - Login no longer starves the connection pool (#285)
 
 - `AuthenticateUserService.execute` (POST `/api/v1/auth/login`) is no longer one
