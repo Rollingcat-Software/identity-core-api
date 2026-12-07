@@ -224,9 +224,9 @@ public class AuthorTrialService implements AuthorTrialUseCase {
         store.assignSlot(slot.id(), attemptId);
 
         log.info("AUDIT: author-trial attempt started — attemptId={}, participant={}, target={}, "
-                        + "mode={}, round={}, position={}, challenge={}",
+                        + "mode={}, round={}, position={}",
                 attemptId, operator.code(), target.code(), mode,
-                slot.roundNo(), slot.position(), slot.challenge());
+                slot.roundNo(), slot.position());
 
         return new SessionView(attemptId, auth.getMfaSessionToken(),
                 operator.code(), target.code(), mode, slot.roundNo(), slot.position(),
