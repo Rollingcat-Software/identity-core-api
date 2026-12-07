@@ -42,7 +42,7 @@ class LoginFactorAttemptRepositoryQueryTest {
                 .contains("failed_attempts = CASE WHEN login_factor_attempts.locked_until <= now() THEN 1"
                         + " ELSE login_factor_attempts.failed_attempts + 1 END")
                 .contains("WHEN login_factor_attempts.locked_until <= now()"
-                        + " THEN CASE WHEN :maxAttempts <= 1 THEN :lockUntil ELSE NULL END")
+                        + " THEN CASE WHEN :maxAttempts <= 1 THEN CAST(:lockUntil AS timestamptz) ELSE NULL END")
                 .as("the lock must be decided in the same statement from the incremented value")
                 .contains("login_factor_attempts.failed_attempts + 1 >= :maxAttempts")
                 .contains("locked_until = CASE")

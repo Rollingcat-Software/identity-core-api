@@ -106,6 +106,14 @@ jobs:
       - name: Verify Docker is available (for Testcontainers)
         run: docker version && docker ps
 
+      - name: Pin the Docker API version for the Testcontainers client
+        # The hosted runner image moved to Docker 29, whose daemon refuses API
+        # versions below 1.44; the docker-java client inside Testcontainers 1.20.x
+        # still asks for 1.32, so every IT died with "Could not find a valid Docker
+        # environment" and main stayed red (2026-12-07). Pinning the client to 1.44
+        # fixes it; drop this step once Testcontainers is 1.21.4 or newer.
+        run: echo 'api.version=1.44' > "$HOME/.docker-java.properties"
+
       - name: Pull pgvector image and alias as postgres:16-alpine
         # Tests reference postgres:16-alpine but Flyway V0 requires the
         # pgvector extension (production runs pgvector/pgvector:pg16).
