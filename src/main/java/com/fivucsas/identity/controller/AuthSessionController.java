@@ -15,6 +15,7 @@ import com.fivucsas.identity.application.port.input.RevokeSessionUseCase;
 import com.fivucsas.identity.application.service.AuthSessionQueryService;
 import com.fivucsas.identity.domain.model.auth.AuthSessionStatus;
 import com.fivucsas.identity.security.TenantScopeResolver;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -52,6 +53,7 @@ public class AuthSessionController {
     private final RevokeAllSessionsUseCase revokeAllSessionsUseCase;
     private final AuthSessionQueryService authSessionQueryService;
     private final TenantScopeResolver tenantScopeResolver;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
 
     // --- /api/v1/auth/sessions endpoints (original AuthSessionController) ---
 
@@ -269,10 +271,6 @@ public class AuthSessionController {
     // --- Private helpers ---
 
     private String getClientIP(HttpServletRequest request) {
-        String xfHeader = request.getHeader("X-Forwarded-For");
-        if (xfHeader == null || xfHeader.isEmpty() || "unknown".equalsIgnoreCase(xfHeader)) {
-            return request.getRemoteAddr();
-        }
-        return xfHeader.split(",")[0].trim();
+        return trustedProxyIpResolver.resolve(request);
     }
 }

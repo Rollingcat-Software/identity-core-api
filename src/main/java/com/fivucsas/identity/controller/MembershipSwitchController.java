@@ -5,6 +5,7 @@ import com.fivucsas.identity.dto.AuthResponse;
 import com.fivucsas.identity.domain.exception.InvalidCredentialsException;
 import com.fivucsas.identity.security.JwtService;
 import com.fivucsas.identity.security.RbacAuthorizationService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import io.jsonwebtoken.Claims;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -51,6 +52,7 @@ public class MembershipSwitchController {
     private final SwitchMembershipUseCase switchMembership;
     private final RbacAuthorizationService rbac;
     private final JwtService jwtService;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
 
     @PostMapping("/switch-membership")
     @SecurityRequirement(name = "bearerAuth")
@@ -126,11 +128,7 @@ public class MembershipSwitchController {
     }
 
     private String getClientIp(HttpServletRequest request) {
-        String xf = request.getHeader("X-Forwarded-For");
-        if (xf == null || xf.isEmpty() || "unknown".equalsIgnoreCase(xf)) {
-            return request.getRemoteAddr();
-        }
-        return xf.split(",")[0].trim();
+        return trustedProxyIpResolver.resolve(request);
     }
 
     private String getUserAgent(HttpServletRequest request) {
