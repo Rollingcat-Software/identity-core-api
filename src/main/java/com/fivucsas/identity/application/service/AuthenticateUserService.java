@@ -253,13 +253,14 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         // engine is OFF by default. When OFF for this tenant we resolve NO
         // Layer-1 methods → layer1IsPassword=true → the hard password gate +
         // legacy step-2/["PASSWORD"] flow run EXACTLY as before.
+        UUID resolvedUserId = user.getId();
         FlowLookup flowLookup = findDefaultLoginFlow(user);
         Optional<AuthFlow> defaultLoginFlow = flowLookup.flow();
         boolean configDriven = user.getTenant() != null
                 && configDrivenLoginPolicy.isEnabledFor(user.getTenant().getId());
         if (configDriven && flowLookup.failure() != null) {
             // Y1: the config-driven engine cannot pick Layer-1 without the flow.
-            throw failFlowEvaluationClosed(command, user.getId(), effects, flowLookup.failure());
+            throw failFlowEvaluationClosed(command, resolvedUserId, effects, flowLookup.failure());
         }
         Set<AuthMethodType> layer1Methods = configDriven
                 ? resolveLayer1Methods(user, defaultLoginFlow)
@@ -300,7 +301,6 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         // when it is locked: a FACE lock must NOT block the password, and a
         // password success must not clear FACE strikes (see recordSuccess below).
         // Read inside this transaction; its writes run after it ends (#285).
-        UUID resolvedUserId = user.getId();
         if (layer1IsPassword) {
             loginAccountStateGuard.enforceFactorAllowed(
                     resolvedUserId, AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress(), effects);
@@ -521,11 +521,11 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
                 // persistence layer. Do NOT fall through to the single-factor mint: a
                 // two-step MFA tenant would otherwise be downgraded to one factor by a
                 // transient DB error. Fail closed with a retryable 503.
-                throw failFlowEvaluationClosed(command, user.getId(), effects, e);
+                throw failFlowEvaluationClosed(command, firstFactor.userId(), effects, e);
             } catch (Exception e) {
                 // Y1: unknown evaluation failure: fail closed with NO token. An internal
                 // error must never be treated as "no MFA configured".
-                throw failFlowEvaluationClosed(command, user.getId(), effects, e);
+                throw failFlowEvaluationClosed(command, firstFactor.userId(), effects, e);
             }
         }
 
