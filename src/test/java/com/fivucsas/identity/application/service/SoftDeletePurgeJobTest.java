@@ -52,6 +52,7 @@ class SoftDeletePurgeJobTest {
     @Mock private AuditLogPort auditLogPort;
     @Mock private com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort biometricDeletionOutbox;
     @Mock private EntityManager entityManager;
+    @Mock private org.springframework.transaction.PlatformTransactionManager transactionManager;
     @Mock private Query query;
 
     @InjectMocks
@@ -120,6 +121,9 @@ class SoftDeletePurgeJobTest {
 
         assertThat(result.purged()).isEqualTo(1);
         assertThat(result.purgedIds()).containsExactly(oldUser.getId());
+        // Each batch must run in its own transaction (a self-invoked @Transactional method
+        // runs with none, which failed in production with TransactionRequiredException).
+        verify(transactionManager).getTransaction(any());
         // Native hard-delete bypasses @SQLDelete (which would otherwise loop forever
         // re-stamping the same soft-deleted rows). See UserRepository.hardDeleteById.
         verify(userRepository).hardDeleteById(oldUser.getId());
