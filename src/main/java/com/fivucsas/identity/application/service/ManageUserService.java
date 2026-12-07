@@ -70,6 +70,16 @@ public class ManageUserService implements ManageUserUseCase {
     public UserResponse createUser(CreateUserCommand command) {
         log.info("Creating new user: {}", command.getEmail());
 
+        // SECURITY (#295 review): user creation is a tenant-scoped write. Without this
+        // guard a TENANT_ADMIN of tenant A could pass tenantId=<B> in the body and mint
+        // an ACTIVE user (role assignment + quota included) inside tenant B, because
+        // `user:create` is not a system permission and a TENANT_ADMIN holds it
+        // implicitly. Defence in depth behind the controller's @PreAuthorize matcher:
+        // a scoped caller may create ONLY within its own tenant, and may not omit the
+        // tenant (which would mint a platform-level user). ROOT keeps its documented
+        // cross-tenant ability. Rejection happens before any read/write.
+        enforceUserCreationTenant(command.getTenantId());
+
         if (userRepository.existsByEmail(command.getEmail())) {
             throw new DuplicateEmailException(command.getEmail());
         }
@@ -301,6 +311,43 @@ public class ManageUserService implements ManageUserUseCase {
      */
     private UUID resolveTenantScope() {
         return tenantScopeResolver.currentScope();
+    }
+
+    /**
+     * Tenant guard for {@link #createUser(CreateUserCommand)} (#295 review).
+     *
+     * <p>A tenant-scoped caller may create a user only inside its OWN tenant. A
+     * foreign {@code tenantId} and a missing one (which would create a tenant-less,
+     * platform-level user) are both refused with 403. ROOT is unrestricted and keeps
+     * both abilities. Mirrors the controller-level gate and
+     * {@code RoleController.createRole}'s {@code canAccessTenant(#request.tenantId)}
+     * rule, so cross-tenant writes behave the same everywhere in the API.</p>
+     */
+    private void enforceUserCreationTenant(String requestedTenantId) {
+        if (rbacService.isRoot()) {
+            return;
+        }
+
+        UUID callerTenantId = resolveTenantScope();
+        UUID targetTenantId = null;
+        if (requestedTenantId != null && !requestedTenantId.isBlank()) {
+            try {
+                targetTenantId = UUID.fromString(requestedTenantId.trim());
+            } catch (IllegalArgumentException e) {
+                throw new UnauthorizedException("Invalid tenant id");
+            }
+        }
+
+        boolean sameTenant = targetTenantId != null
+                && callerTenantId != null
+                && !TenantScopeResolver.FAIL_CLOSED_EMPTY_SCOPE.equals(callerTenantId)
+                && callerTenantId.equals(targetTenantId);
+        if (!sameTenant) {
+            log.warn("AUDIT: user creation refused — caller tenant {} may not create a user in tenant {}",
+                    callerTenantId, targetTenantId);
+            throw new UnauthorizedException(
+                    "You may only create users within your own tenant");
+        }
     }
 
     @Override
