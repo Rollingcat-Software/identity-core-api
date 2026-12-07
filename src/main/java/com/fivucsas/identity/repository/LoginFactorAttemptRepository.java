@@ -50,7 +50,7 @@ public interface LoginFactorAttemptRepository extends JpaRepository<LoginFactorA
                 (user_id, auth_method, failed_attempts, locked_until, updated_at)
             VALUES
                 (:userId, :authMethod, 1,
-                 CASE WHEN :maxAttempts <= 1 THEN :lockUntil ELSE NULL END,
+                 CASE WHEN :maxAttempts <= 1 THEN CAST(:lockUntil AS timestamptz) ELSE NULL END,
                  now())
             ON CONFLICT (user_id, auth_method) DO UPDATE SET
                 failed_attempts = CASE
@@ -59,9 +59,9 @@ public interface LoginFactorAttemptRepository extends JpaRepository<LoginFactorA
                 END,
                 locked_until = CASE
                     WHEN login_factor_attempts.locked_until <= now()
-                        THEN CASE WHEN :maxAttempts <= 1 THEN :lockUntil ELSE NULL END
+                        THEN CASE WHEN :maxAttempts <= 1 THEN CAST(:lockUntil AS timestamptz) ELSE NULL END
                     WHEN login_factor_attempts.failed_attempts + 1 >= :maxAttempts
-                        THEN :lockUntil
+                        THEN CAST(:lockUntil AS timestamptz)
                     ELSE login_factor_attempts.locked_until
                 END,
                 updated_at = now()
