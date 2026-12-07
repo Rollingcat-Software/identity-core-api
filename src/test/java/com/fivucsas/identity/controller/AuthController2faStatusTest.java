@@ -30,9 +30,11 @@ import com.fivucsas.identity.security.JwtAuthenticationFilter;
 import com.fivucsas.identity.security.RateLimitService;
 import com.fivucsas.identity.security.TotpSecretCipher;
 import com.fivucsas.identity.service.RefreshTokenService;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.annotation.Import;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
@@ -91,6 +93,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
                 org.springframework.boot.autoconfigure.security.servlet.SecurityFilterAutoConfiguration.class
         })
 @ActiveProfiles("test")
+@Import(TrustedProxyIpResolver.class)
 @AutoConfigureMockMvc(addFilters = false)
 @DisplayName("AuthController — /verify* and /2fa/verify* HTTP status corrections (P1)")
 class AuthController2faStatusTest {
@@ -142,6 +145,8 @@ class AuthController2faStatusTest {
     @MockBean private com.fivucsas.identity.application.service.LoginConfigService loginConfigService;
     @MockBean private com.fivucsas.identity.application.service.mfa.AvailableMethodsResolver availableMethodsResolver;
     @MockBean private com.fivucsas.identity.application.service.PuzzleLayerPolicy puzzleLayerPolicy;
+    @MockBean private com.fivucsas.identity.application.port.output.PuzzleSessionGuardPort puzzleSessionGuard;
+    @MockBean private com.fivucsas.identity.application.service.attestation.AttestationChallengeIssuer attestationChallengeIssuer;
 
     @BeforeEach
     void setUp() {

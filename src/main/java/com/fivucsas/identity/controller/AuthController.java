@@ -34,6 +34,7 @@ import com.fivucsas.identity.domain.exception.OtpAttemptsExhaustedException;
 import com.fivucsas.identity.domain.exception.UserNotFoundException;
 import com.fivucsas.identity.security.RateLimitService;
 import com.fivucsas.identity.security.TotpSecretCipher;
+import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -48,6 +49,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import com.fivucsas.identity.application.port.output.PuzzleSessionGuardPort;
 import com.fivucsas.identity.application.port.output.TokenGenerationPort;
 import com.fivucsas.identity.dto.AvailableMfaMethod;
 import com.fivucsas.identity.entity.AuthFlowStep;
@@ -91,6 +93,7 @@ public class AuthController {
     private final SmsService smsService;
     private final PasswordEncoder passwordEncoder;
     private final RateLimitService rateLimitService;
+    private final TrustedProxyIpResolver trustedProxyIpResolver;
     private final AuthFlowRepositoryPort authFlowRepository;
     private final TotpService totpService;
     private final BiometricServicePort biometricService;
@@ -110,8 +113,9 @@ public class AuthController {
     private final com.fivucsas.identity.application.service.LoginConfigService loginConfigService;
     private final com.fivucsas.identity.application.service.mfa.AvailableMethodsResolver availableMethodsResolver;
     private final com.fivucsas.identity.application.service.PuzzleLayerPolicy puzzleLayerPolicy;
-    private final com.fasterxml.jackson.databind.ObjectMapper puzzleObjectMapper =
-            new com.fasterxml.jackson.databind.ObjectMapper();
+    private final PuzzleSessionGuardPort puzzleSessionGuard;
+    private final com.fivucsas.identity.application.service.attestation.AttestationChallengeIssuer
+            attestationChallengeIssuer;
 
     private static final String EMAIL_VERIFY_OTP_PREFIX = "email-verify:";
     private static final String PHONE_VERIFY_OTP_PREFIX = "phone-verify:";
@@ -1151,6 +1155,17 @@ public class AuthController {
     // ------------------------------------------------------------------------
 
     /**
+     * Max bio puzzle sessions one MFA session token may create (security review S2).
+     * bio caps failed attempts per puzzle SESSION (3); without this cap a client
+     * could create a fresh session after every 3 failures and retry forever.
+     */
+    static final int MAX_PUZZLE_SESSIONS_PER_MFA_SESSION = 3;
+    /** Counter lifetime: comfortably longer than an MFA session (15 min). */
+    private static final java.time.Duration PUZZLE_CREATE_COUNTER_TTL = java.time.Duration.ofMinutes(30);
+    /** Trace-contract record lifetime: longer than a bio puzzle session (300 s). */
+    private static final java.time.Duration PUZZLE_CONTRACT_RECORD_TTL = java.time.Duration.ofMinutes(10);
+
+    /**
      * CREATE a server-issued puzzle session for the in-progress MFA step.
      *
      * <p>Request body: {@code {"sessionToken":"<mfa session token>"}}. Any
@@ -1204,8 +1219,29 @@ public class AuthController {
                     .body(Map.of("message", "Puzzle step is not configured"));
         }
 
+        // S2: bound the number of bio puzzle sessions per MFA session token, so the
+        // bio per-session attempt cap cannot be reset by creating new sessions.
+        // Counted BEFORE the bio call (failed creates count too). Fail CLOSED when
+        // the counter store is unavailable: the counter IS the cap.
+        long creates;
+        try {
+            creates = puzzleSessionGuard.incrementCreates(sha256Hex(sessionToken), PUZZLE_CREATE_COUNTER_TTL);
+        } catch (IllegalStateException e) {
+            log.error("AUDIT: PUZZLE session create rejected — create counter unavailable, userId={}", userId);
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("message", "Puzzle session service unavailable"));
+        }
+        if (creates > MAX_PUZZLE_SESSIONS_PER_MFA_SESSION) {
+            log.warn("AUDIT: PUZZLE session create throttled — userId={}, creates={}, max={}",
+                    userId, creates, MAX_PUZZLE_SESSIONS_PER_MFA_SESSION);
+            throw new com.fivucsas.identity.exception.RateLimitExceededException(
+                    "Too many puzzle attempts for this sign-in. Please start the sign-in again.",
+                    PUZZLE_CREATE_COUNTER_TTL.getSeconds());
+        }
+
         Map<String, Object> bioResponse = biometricService.createPuzzleSession(
-                tenantId, userId, policy.allowedChallengeTypes(), policy.count(), policy.difficulty());
+                tenantId, userId, policy.allowedChallengeTypes(), policy.count(), policy.difficulty(),
+                policy.alsoMatchFaceIdentity());
 
         // Fail-closed: a session without an opaque session_id is an error map.
         Object sessionId = bioResponse != null ? bioResponse.get("session_id") : null;
@@ -1215,7 +1251,32 @@ public class AuthController {
             return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
                     .body(Map.of("message", "Could not create puzzle session"));
         }
-        log.info("AUDIT: PUZZLE session created — userId={}, tenantId={}, count={}", userId, tenantId, policy.count());
+        // S5: record the trace contract bio advertised for this session so the
+        // verdict handler knows whether to demand binding_checked (v2) or keep the
+        // legacy v1 behaviour (bio flag OFF). Server-to-server data, never client.
+        String contract = PuzzleSessionGuardPort.CONTRACT_V2.equals(bioResponse.get("trace_contract"))
+                ? PuzzleSessionGuardPort.CONTRACT_V2
+                : PuzzleSessionGuardPort.CONTRACT_V1;
+        puzzleSessionGuard.recordTraceContract(String.valueOf(sessionId), contract, PUZZLE_CONTRACT_RECORD_TTL);
+        log.info("AUDIT: PUZZLE session created — userId={}, tenantId={}, count={}, contract={}, create={}/{}",
+                userId, tenantId, policy.count(), contract, creates, MAX_PUZZLE_SESSIONS_PER_MFA_SESSION);
+        // Attested puzzle binding (default OFF): issue a single-use hardware-attestation
+        // challenge bound to this MFA session + puzzle session. Absent when the policy
+        // is off, so the flag-OFF response is bio's verbatim.
+        if (attestationChallengeIssuer.applies(tenantId, policy.alsoMatchFaceIdentity())) {
+            Map<String, Object> withChallenge = new java.util.LinkedHashMap<>(bioResponse);
+            try {
+                withChallenge.put("attestation_challenge",
+                        attestationChallengeIssuer.issue(String.valueOf(sessionId), mfaSession.getId()));
+            } catch (IllegalStateException e) {
+                log.error("AUDIT: PUZZLE attestation challenge issue failed — userId={}: {}", userId, e.getMessage());
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                        .body(Map.of("message", "Puzzle session service unavailable"));
+            }
+            withChallenge.put("attestation_payload_version",
+                    com.fivucsas.identity.application.service.attestation.AttestedBindingPayload.VERSION);
+            return ResponseEntity.ok(withChallenge);
+        }
         return ResponseEntity.ok(bioResponse);
     }
 
@@ -1282,7 +1343,8 @@ public class AuthController {
      * Parsed allowed-challenge policy for a PUZZLE step: the challenge types bio
      * may choose from, how many to issue, and an optional difficulty hint.
      */
-    private record PuzzleStepPolicy(List<String> allowedChallengeTypes, int count, String difficulty) {
+    private record PuzzleStepPolicy(List<String> allowedChallengeTypes, int count, String difficulty,
+                                    boolean alsoMatchFaceIdentity) {
     }
 
     /**
@@ -1305,45 +1367,32 @@ public class AuthController {
         if (step == null) {
             return null;
         }
-        String configJson = step.getConfig();
-        if (configJson == null || configJson.isBlank()) {
-            return null;
-        }
+        // One shared definition of the config shape (PuzzleStepConfig) so the
+        // flow write path and every reader agree. Empty = fail closed.
+        return com.fivucsas.identity.application.service.PuzzleStepConfig.parse(step.getConfig())
+                .filter(com.fivucsas.identity.application.service.PuzzleStepConfig::hasChallenges)
+                .map(cfg -> new PuzzleStepPolicy(
+                        cfg.allowedChallengeTypes(),
+                        // Cannot issue more distinct challenges than the allow-list
+                        // holds; clamp so bio's count<=len(allowed) constraint holds.
+                        Math.min(cfg.count(), cfg.allowedChallengeTypes().size()),
+                        cfg.difficulty(),
+                        // Tells bio whether the verdict may require the binding-frame
+                        // check (a superset of the handler's double-gate).
+                        cfg.alsoMatchFaceIdentity()))
+                .orElseGet(() -> {
+                    log.warn("PUZZLE step config missing or not of the puzzleConfig shape — failing closed");
+                    return null;
+                });
+    }
+
+    private static String sha256Hex(String value) {
         try {
-            com.fasterxml.jackson.databind.JsonNode root = puzzleObjectMapper.readTree(configJson);
-            com.fasterxml.jackson.databind.JsonNode puzzle = root.get("puzzleConfig");
-            if (puzzle == null || !puzzle.isObject()) {
-                return null;
-            }
-            List<String> allowed = new ArrayList<>();
-            com.fasterxml.jackson.databind.JsonNode typesNode = puzzle.get("allowedChallengeTypes");
-            if (typesNode != null && typesNode.isArray()) {
-                for (com.fasterxml.jackson.databind.JsonNode t : typesNode) {
-                    String v = t.asText(null);
-                    if (v != null && !v.isBlank()) {
-                        allowed.add(v.trim().toLowerCase(Locale.ROOT));
-                    }
-                }
-            }
-            if (allowed.isEmpty()) {
-                return null;
-            }
-            com.fasterxml.jackson.databind.JsonNode countNode = puzzle.get("count");
-            int count = (countNode != null && countNode.isInt()) ? countNode.asInt() : 1;
-            if (count < 1) {
-                count = 1;
-            }
-            if (count > allowed.size()) {
-                // Cannot issue more distinct challenges than the allow-list holds;
-                // clamp so bio's count<=len(allowed) constraint is satisfied.
-                count = allowed.size();
-            }
-            com.fasterxml.jackson.databind.JsonNode diffNode = puzzle.get("difficulty");
-            String difficulty = (diffNode != null && diffNode.isTextual()) ? diffNode.asText() : null;
-            return new PuzzleStepPolicy(allowed, count, difficulty);
-        } catch (Exception e) {
-            log.warn("PUZZLE step config unparseable as JSON — failing closed: {}", e.getMessage());
-            return null;
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
         }
     }
 
@@ -1439,11 +1488,7 @@ public class AuthController {
     // Utility methods
 
     private String getClientIP(HttpServletRequest request) {
-        String xfHeader = request.getHeader("X-Forwarded-For");
-        if (xfHeader == null || xfHeader.isEmpty() || "unknown".equalsIgnoreCase(xfHeader)) {
-            return request.getRemoteAddr();
-        }
-        return xfHeader.split(",")[0].trim();
+        return trustedProxyIpResolver.resolve(request);
     }
 
     private String getUserAgent(HttpServletRequest request) {

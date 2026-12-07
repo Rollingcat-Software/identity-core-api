@@ -167,6 +167,43 @@ public interface BiometricServicePort {
     Map<String, Object> verifyVoice(UUID userId, String voiceData);
 
     /**
+     * Verifies a user's voice from a CLIENT-SIDE precomputed embedding (256-dim
+     * Resemblyzer speaker vector) instead of audio — audit-H3 GPU-less path,
+     * where the embedding is computed in the browser so the raw audio never
+     * leaves the device. Routes to the biometric-processor's
+     * {@code POST /voice/verify-embedding} endpoint.
+     *
+     * <p>Gated by {@code ClientSideVoiceEmbeddingPolicy} at the call site; the
+     * legacy audio {@link #verifyVoice} path is unchanged. The embedding alone
+     * carries no audio, so the server-side replay/liveness check cannot run on
+     * it — an embedding VOICE factor MUST be paired with a liveness factor in the
+     * auth flow.
+     *
+     * @param tenantId  optional tenant identifier (currently unused by the bio
+     *                  voice routes, which are user-scoped; forwarded for parity
+     *                  + forward-compat, null/blank omitted)
+     * @param userId    the user ID to verify against
+     * @param embedding the 256-dim client-side speaker embedding (list of floats)
+     * @return Map containing verification response data (e.g. {@code verified})
+     */
+    Map<String, Object> verifyVoiceEmbedding(String tenantId, UUID userId, List<Double> embedding);
+
+    /**
+     * Enrolls a user's voice from a CLIENT-SIDE precomputed embedding (256-dim
+     * Resemblyzer speaker vector) instead of audio — audit-H3 GPU-less path.
+     * Routes to the biometric-processor's {@code POST /voice/enroll-embedding}
+     * endpoint. Mirrors {@link #enrollVoice(UUID, String, boolean)} but with the
+     * embedding already computed off-device.
+     *
+     * @param tenantId  optional tenant identifier (see {@link #verifyVoiceEmbedding})
+     * @param userId    the user ID to enroll
+     * @param embedding the 256-dim client-side speaker embedding (list of floats)
+     * @param optimize  re-enroll &amp; optimize: fuse into the existing centroid
+     * @return Map containing enrollment response data (e.g. {@code success})
+     */
+    Map<String, Object> enrollVoiceEmbedding(String tenantId, UUID userId, List<Double> embedding, boolean optimize);
+
+    /**
      * Deletes a user's enrolled face biometric data.
      *
      * @param userId the user ID
@@ -258,6 +295,52 @@ public interface BiometricServicePort {
      *         present in {@code tenantId}; {@code false} otherwise (incl. errors)
      */
     boolean hasEnrollment(UUID userId, String tenantId);
+
+    /**
+     * Probes whether the bio VOICE store actually holds a voiceprint for the
+     * given user — the authoritative existence check used by
+     * {@code EnrollmentHealthService} to stop FAKING VOICE/FACE as always-enrolled
+     * (login triage F2/F7). Routes to bio {@code GET /voice/{userId}/exists},
+     * which returns {@code {user_id, exists}} via a cheap {@code SELECT EXISTS(...)}
+     * — no inference, no vector decrypt.
+     *
+     * <p><b>Tri-state by design.</b> A definitive 200 verdict returns
+     * {@code TRUE}/{@code FALSE}. A transport error / unreachable service / 5xx /
+     * malformed response returns {@code null} (= UNKNOWN), so the caller can
+     * fail-OPEN on a bio OUTAGE (don't lock everyone out) while still honouring a
+     * definitive {@code exists:false}. Voice verify is not tenant-scoped, so this
+     * probe is by {@code userId} only.</p>
+     *
+     * @param userId the user to probe
+     * @return {@code TRUE} if a voiceprint is confirmed present, {@code FALSE} if
+     *         confirmed absent, {@code null} if the bio service could not give a
+     *         definitive answer (outage/error)
+     */
+    Boolean voiceEnrollmentExists(UUID userId);
+
+    /**
+     * Probes whether the bio FACE store actually holds an embedding for the given
+     * user under the given tenant — the authoritative existence check used by
+     * {@code EnrollmentHealthService} (login triage F9 "fake-enrolled" trap).
+     * Routes to bio {@code GET /face/{userId}/exists} (optional {@code ?tenant_id=}
+     * for verify-path parity), which returns {@code {user_id, exists}} via a cheap
+     * {@code SELECT EXISTS(...)}.
+     *
+     * <p><b>Tri-state by design</b> — same contract as
+     * {@link #voiceEnrollmentExists}: {@code TRUE}/{@code FALSE} on a definitive
+     * 200; {@code null} (UNKNOWN) on transport/5xx so the caller can fail-OPEN on
+     * a bio outage. Distinct from {@link #hasEnrollment} (which is a fail-CLOSED
+     * 1:N {@code /embeddings/export} listing for the flag reconciler); this is a
+     * direct, fail-open-on-outage 1:1 existence probe for live login routing.</p>
+     *
+     * @param userId   the user to probe
+     * @param tenantId the tenant the embedding is scoped to (null/blank → bio
+     *                 default tenant)
+     * @return {@code TRUE} if a face embedding is confirmed present, {@code FALSE}
+     *         if confirmed absent, {@code null} if the bio service could not give a
+     *         definitive answer (outage/error)
+     */
+    Boolean faceEnrollmentExists(UUID userId, String tenantId);
 
     /**
      * Verifies the passive-authentication (chip-authenticity) of an eMRTD
@@ -368,6 +451,26 @@ public interface BiometricServicePort {
                                             String difficulty);
 
     /**
+     * Same as {@link #createPuzzleSession(UUID, UUID, List, int, String)}, also
+     * telling bio whether the verdict may require the puzzle contract v2
+     * binding-frame consistency check ({@code require_identity_binding}, from the
+     * step's {@code alsoMatchFaceIdentity}). With {@code false} bio does not retain
+     * the per-challenge face windows (a smaller session); a later binding-required
+     * verdict then fails closed. Ignored by bio v1.
+     *
+     * <p>Default delegates to the 5-arg create so other implementations stay
+     * source-compatible.
+     */
+    default Map<String, Object> createPuzzleSession(UUID tenantId,
+                                                    UUID userId,
+                                                    List<String> allowedChallengeTypes,
+                                                    int count,
+                                                    String difficulty,
+                                                    boolean requireIdentityBinding) {
+        return createPuzzleSession(tenantId, userId, allowedChallengeTypes, count, difficulty);
+    }
+
+    /**
      * Submits one completed challenge's traces to an existing puzzle session for
      * per-challenge scoring (UX feedback — NOT the auth gate; that is
      * {@link #getPuzzleVerdict}).
@@ -416,4 +519,45 @@ public interface BiometricServicePort {
      *         error map on failure
      */
     Map<String, Object> getPuzzleVerdict(String sessionId, UUID userId, UUID tenantId);
+
+    /**
+     * Same AUTHORITATIVE, consuming verdict as
+     * {@link #getPuzzleVerdict(String, UUID, UUID)}, for a PUZZLE step that ALSO
+     * matches face identity ({@code puzzleConfig.alsoMatchFaceIdentity}).
+     *
+     * <p>Adds {@code require_identity_binding:true} and the client-declared
+     * {@code binding_frame} ({@code {t, f:[96 ints]}} — timestamp + trace-subset
+     * landmarks of the frame the identity embedding was computed from) to the bio
+     * verdict body. Under bio's puzzle contract v2 ({@code PUZZLE_TRACE_V2_ENABLED})
+     * the verdict then also requires that frame to lie inside a verified
+     * face-challenge window of the SAME session with consistent geometry
+     * (binding-frame consistency check: it only compares the client-declared frame
+     * with the client's own trace, so it does NOT prove the embedding came from the
+     * live capture); a {@code null}/malformed frame fails closed there. bio v2 then
+     * answers {@code binding_checked:true} when the check ran and passed. On bio v1
+     * the extra fields are ignored (legacy behaviour, no {@code binding_checked}).
+     *
+     * <p>Default implementation delegates to the 3-arg verdict (no binding) so
+     * alternative implementations stay source-compatible.
+     *
+     * @param bindingFrame the client-declared binding frame, or {@code null}
+     */
+    default Map<String, Object> getPuzzleVerdictWithBinding(String sessionId, UUID userId, UUID tenantId,
+                                                            Map<String, Object> bindingFrame) {
+        return getPuzzleVerdict(sessionId, userId, tenantId);
+    }
+
+    /**
+     * Same consuming, binding-required verdict as
+     * {@link #getPuzzleVerdictWithBinding(String, UUID, UUID, Map)}, additionally
+     * asking bio for the canonical {@code trace_digest} of the traces it scored
+     * ({@code include_trace_digest:true}). Used by the ATTESTED puzzle binding
+     * ({@code docs/ATTESTED_PUZZLE_BINDING.md}): the attested client's signature
+     * must cover exactly this digest. A bio that does not return the digest makes
+     * the attested step fail closed (the default here omits it).
+     */
+    default Map<String, Object> getPuzzleVerdictWithAttestedBinding(String sessionId, UUID userId, UUID tenantId,
+                                                                    Map<String, Object> bindingFrame) {
+        return getPuzzleVerdictWithBinding(sessionId, userId, tenantId, bindingFrame);
+    }
 }

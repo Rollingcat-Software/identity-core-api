@@ -55,6 +55,16 @@ services:
       APP_SECURITY_JWT_ALLOW_HS512: ${APP_SECURITY_JWT_ALLOW_HS512:-true}
       APP_SECURITY_JWT_ISSUER: ${APP_SECURITY_JWT_ISSUER:-}
       APP_SECURITY_JWT_AUDIENCE: ${APP_SECURITY_JWT_AUDIENCE:-}
+      # K4 — peers allowed to supply X-Forwarded-For. Traefik reaches the API
+      # over the external `proxy` Docker network, measured 2026-11-30 on the
+      # production host as 172.18.0.0/16 (Traefik 172.18.0.5). Only that
+      # network is trusted: other containers on `backend` (172.19.0.0/16) are
+      # not proxies, so their XFF is ignored. Traefik's entry points use
+      # forwardedHeaders.trustedIPs: [] and overwrite any client XFF with the
+      # TCP peer, so the right-most hop is the real client. If the proxy
+      # network is recreated with another subnet, update this value; a wrong
+      # value fails closed (every client shares Traefik's bucket).
+      APP_SECURITY_TRUSTED_PROXIES: ${APP_SECURITY_TRUSTED_PROXIES:-172.18.0.0/16,127.0.0.1/32,::1/128}
       # PR #57 — WebAuthn origin allowlist (replaces substring `contains()` trick).
       WEBAUTHN_ALLOWED_ORIGINS: ${WEBAUTHN_ALLOWED_ORIGINS:-https://app.fivucsas.com,https://verify.fivucsas.com,https://demo.fivucsas.com}
       # Emergency rebuild override — V24/V40/V41 checksum drift between prod
@@ -65,12 +75,73 @@ services:
       # Daily cron at 03:30 server time. Operator must run dry-run first via
       # DELETE /api/v1/admin/purge/dry-run before flipping to true.
       APP_PURGE_SOFT_DELETE_ENABLED: ${APP_PURGE_SOFT_DELETE_ENABLED:-false}
+      # Biometric-template deletion outbox worker (V87) kill-switch. Default ON:
+      # deleting a user removes their face/voice templates in biometric-processor.
+      # false = pause draining only (rows stay queued). Independent of the purge flag.
+      APP_BIOMETRIC_DELETION_OUTBOX_ENABLED: ${APP_BIOMETRIC_DELETION_OUTBOX_ENABLED:-true}
+      APP_DEVBENCH_ENABLED: ${APP_DEVBENCH_ENABLED:-true}
+      APP_DEVBENCH_DAILY_CAP: ${APP_DEVBENCH_DAILY_CAP:-5000}
+      # Catch-all tenant for uninvited self-registration whose email domain matches
+      # no tenant (K5 / #297). Production has NO "default" tenant — the existing
+      # `fivucsas` tenant is the catch-all (verified to exist, ACTIVE). MUST be
+      # listed here: the explicit environment: block (not env_file:) is what reaches
+      # the container. The app logs a WARN at startup when this slug does not exist,
+      # and refuses such registrations (422) rather than joining an arbitrary tenant.
+      APP_DEFAULT_TENANT_SLUG: ${APP_DEFAULT_TENANT_SLUG:-fivucsas}
       # Config-driven login engine kill-switch (task #16, ships DARK 2026-05-30).
       # Default OFF = byte-identical legacy password-first login. Reversible via
       # .env.prod + `up -d` recreate (no image rebuild). Roll out dark → staging
       # → canary one tenant (set _TENANTS to its UUID) → global (_LOGIN=true).
       APP_AUTH_CONFIG_DRIVEN_LOGIN: ${APP_AUTH_CONFIG_DRIVEN_LOGIN:-false}
       APP_AUTH_CONFIG_DRIVEN_LOGIN_TENANTS: ${APP_AUTH_CONFIG_DRIVEN_LOGIN_TENANTS:-}
+      # Client-side face embedding (SP-A go-live). MUST be listed here — explicit
+      # environment: block, NOT env_file:, so a var only in .env.prod is NOT passed
+      # into the container. THIS GAP made the flag dead: the server logged
+      # `missing_face_image` on every face login because the handler's embedding
+      # path never engaged (app.auth.client-side-embedding fell back to its default
+      # false), even though .env.prod set it true. When ON, the browser computes the
+      # Facenet512 vector and the server does ONLY a pgvector cosine compare (GPU-less,
+      # scales) — the raw image never leaves the device. Default OFF = legacy
+      # server-side MTCNN+Facenet512 image path. Reversible via .env.prod + `up -d`
+      # recreate (no rebuild). Canary one tenant via _TENANTS=<uuid>. Pair ordering:
+      # this (identity) flag ON before web VITE_CLIENT_SIDE_EMBEDDING.
+      APP_AUTH_CLIENT_SIDE_EMBEDDING: ${APP_AUTH_CLIENT_SIDE_EMBEDDING:-false}
+      APP_AUTH_CLIENT_SIDE_EMBEDDING_TENANTS: ${APP_AUTH_CLIENT_SIDE_EMBEDDING_TENANTS:-}
+      # Embedding FACE liveness rule (gap Ü2): OFF | AUDIT | ENFORCE, default AUDIT
+      # (prod behaviour unchanged, unpaired embedding logins/enrollments audited).
+      # Listed here for the same explicit-environment reason as the flag above.
+      # Canary ENFORCE per tenant via _ENFORCE_TENANTS. Rollback = AUDIT + `up -d`.
+      APP_AUTH_FACE_EMBEDDING_LIVENESS_MODE: ${APP_AUTH_FACE_EMBEDDING_LIVENESS_MODE:-AUDIT}
+      APP_AUTH_FACE_EMBEDDING_LIVENESS_ENFORCE_TENANTS: ${APP_AUTH_FACE_EMBEDDING_LIVENESS_ENFORCE_TENANTS:-}
+      # Client-side VOICE embedding (audit H3, GPU-less). MUST be listed here for
+      # the SAME reason as the face flag above (explicit environment: block, not
+      # env_file:). When ON, the browser computes the 256-d Resemblyzer speaker
+      # vector and the server does ONLY a pgvector cosine compare — the raw audio
+      # never leaves the device. Default OFF = legacy server-side Resemblyzer
+      # forward pass on uploaded audio. Reversible via .env.prod + `up -d` recreate
+      # (no rebuild). Canary one tenant via _TENANTS=<uuid>. Pair ordering: this
+      # (identity) flag ON before web VITE_CLIENT_SIDE_VOICE_EMBEDDING. NOTE: the
+      # browser preprocessing port is a documented scaffold (not yet parity-verified
+      # — see biometric-processor docs/design/VOICE_CLIENT_EMBEDDING_SPEC.md); keep
+      # OFF until the client mel+VAD is validated.
+      APP_AUTH_CLIENT_SIDE_VOICE_EMBEDDING: ${APP_AUTH_CLIENT_SIDE_VOICE_EMBEDDING:-false}
+      APP_AUTH_CLIENT_SIDE_VOICE_EMBEDDING_TENANTS: ${APP_AUTH_CLIENT_SIDE_VOICE_EMBEDDING_TENANTS:-}
+      # Puzzle as a first-class auth-flow layer (app.auth.puzzle-layer /
+      # app.auth.puzzle-layer-tenants, PuzzleLayerPolicy). MUST be listed here for
+      # the same reason as the flags above (explicit environment: block, not
+      # env_file:). Default OFF = PUZZLE absent from the catalog and every
+      # login-config response (byte-identical to before). Canary one tenant via
+      # _TENANTS=<uuid>; reversible via .env.prod + `up -d` recreate (no rebuild).
+      APP_AUTH_PUZZLE_LAYER: ${APP_AUTH_PUZZLE_LAYER:-false}
+      APP_AUTH_PUZZLE_LAYER_TENANTS: ${APP_AUTH_PUZZLE_LAYER_TENANTS:-}
+      # Attested puzzle binding (docs/ATTESTED_PUZZLE_BINDING.md), default OFF.
+      # Set the release signing-cert SHA-256 BEFORE enabling (empty ⇒ all rejected).
+      APP_AUTH_ATTESTED_BINDING: ${APP_AUTH_ATTESTED_BINDING:-false}
+      APP_AUTH_ATTESTED_BINDING_TENANTS: ${APP_AUTH_ATTESTED_BINDING_TENANTS:-}
+      APP_AUTH_ATTESTATION_ANDROID_PACKAGE: ${APP_AUTH_ATTESTATION_ANDROID_PACKAGE:-com.fivucsas.mobile}
+      APP_AUTH_ATTESTATION_ANDROID_SIGNING_CERT_SHA256: ${APP_AUTH_ATTESTATION_ANDROID_SIGNING_CERT_SHA256:-}
+      APP_AUTH_ATTESTATION_ANDROID_REQUIRE_STRONGBOX: ${APP_AUTH_ATTESTATION_ANDROID_REQUIRE_STRONGBOX:-false}
+      APP_AUTH_ATTESTATION_ANDROID_REVOCATION_FAIL_POLICY: ${APP_AUTH_ATTESTATION_ANDROID_REVOCATION_FAIL_POLICY:-closed}
       # NFC serial-only login (2026-06-01). MUST be listed here — the service uses an
       # explicit `environment:` block, NOT `env_file:`, so a var only in .env.prod is
       # NOT passed into the container (this exact gap left the flag dead after the
@@ -110,7 +181,11 @@ services:
       LOGGING_LEVEL_SQL: WARN
       MANAGEMENT_ENDPOINTS_ENABLED: "true"
       MANAGEMENT_HEALTH_SHOW_DETAILS: authorized
-      FEATURE_EMAIL_VERIFICATION_ENABLED: "true"
+      # Operator-tunable from .env.prod (non-secret). Production currently runs with
+      # both set to false there; defaults keep the repository behavior. Disabling the
+      # mail health contributor keeps /actuator/health UP when SMTP is unreachable.
+      MANAGEMENT_HEALTH_MAIL_ENABLED: ${MANAGEMENT_HEALTH_MAIL_ENABLED:-true}
+      FEATURE_EMAIL_VERIFICATION_ENABLED: ${FEATURE_EMAIL_VERIFICATION_ENABLED:-true}
       FEATURE_PHONE_VERIFICATION_ENABLED: "false"
       FEATURE_TWO_FACTOR_AUTH_ENABLED: "false"
       FEATURE_SOCIAL_LOGIN_ENABLED: "false"

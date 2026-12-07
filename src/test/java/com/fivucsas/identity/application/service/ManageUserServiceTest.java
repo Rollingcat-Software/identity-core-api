@@ -72,6 +72,15 @@ class ManageUserServiceTest {
     @Mock
     private UserRoleRepositoryPort userRoleRepository;
 
+    @Mock
+    private com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort biometricDeletionOutbox;
+
+    @Mock
+    private com.fivucsas.identity.repository.JpaTenantRepository tenantRepository;
+
+    private static final UUID TENANT_A = UUID.fromString("0a0a0a0a-0000-4000-8000-00000000000a");
+    private static final UUID TENANT_B = UUID.fromString("0b0b0b0b-0000-4000-8000-00000000000b");
+
     @InjectMocks
     private ManageUserService manageUserService;
 
@@ -101,6 +110,130 @@ class ManageUserServiceTest {
     @Nested
     @DisplayName("Create User Tests")
     class CreateUserTests {
+
+        @BeforeEach
+        void defaultToRootCaller() {
+            // The pre-existing create tests exercise the ROOT path; the tenant-guard
+            // tests below override this to a tenant-scoped caller.
+            lenient().when(rbacService.isRoot()).thenReturn(true);
+        }
+
+        @Test
+        @DisplayName("Should refuse creating a user in another tenant and write nothing")
+        void shouldRefuseCreatingUserInAnotherTenant() {
+            // Given — tenant-A admin, body asks for tenant B
+            CreateUserCommand command = CreateUserCommand.builder()
+                .email("cross-tenant@example.com")
+                .password("Password123!")
+                .firstName("Jane")
+                .lastName("Smith")
+                .tenantId(TENANT_B.toString())
+                .build();
+
+            when(rbacService.isRoot()).thenReturn(false);
+            when(tenantScopeResolver.currentScope()).thenReturn(TENANT_A);
+
+            // When/Then — the guard runs before the tenant row is even loaded.
+            assertThatThrownBy(() -> manageUserService.createUser(command))
+                .isInstanceOf(UnauthorizedException.class)
+                .hasMessageContaining("own tenant");
+
+            verify(userRepository, never()).save(any());
+            verify(userRepository, never()).existsByEmail(any());
+        }
+
+        @Test
+        @DisplayName("Should refuse a tenant-scoped caller that omits tenantId (platform-level user)")
+        void shouldRefuseTenantLessCreationByScopedCaller() {
+            CreateUserCommand command = CreateUserCommand.builder()
+                .email("tenantless@example.com")
+                .password("Password123!")
+                .firstName("Jane")
+                .lastName("Smith")
+                .build();
+
+            when(rbacService.isRoot()).thenReturn(false);
+            when(tenantScopeResolver.currentScope()).thenReturn(TENANT_A);
+
+            assertThatThrownBy(() -> manageUserService.createUser(command))
+                .isInstanceOf(UnauthorizedException.class);
+
+            verify(userRepository, never()).save(any());
+        }
+
+        @Test
+        @DisplayName("Should create a user in the caller's own tenant")
+        void shouldCreateUserInOwnTenant() {
+            CreateUserCommand command = CreateUserCommand.builder()
+                .email("same-tenant@example.com")
+                .password("Password123!")
+                .firstName("Jane")
+                .lastName("Smith")
+                .tenantId(TENANT_A.toString())
+                .build();
+
+            when(rbacService.isRoot()).thenReturn(false);
+            when(tenantScopeResolver.currentScope()).thenReturn(TENANT_A);
+            when(tenantRepository.findById(TENANT_A))
+                .thenReturn(Optional.of(Tenant.builder().id(TENANT_A).name("A").build()));
+            when(userRepository.countByTenantId(TENANT_A)).thenReturn(0L);
+            when(userRepository.existsByEmail("same-tenant@example.com")).thenReturn(false);
+            when(passwordEncoder.encode("Password123!")).thenReturn(VALID_BCRYPT_HASH);
+            when(userRepository.save(any(User.class))).thenAnswer(inv -> {
+                User user = inv.getArgument(0);
+                return User.builder()
+                    .id(UUID.randomUUID())
+                    .email(user.getEmail())
+                    .firstName(user.getFirstName())
+                    .lastName(user.getLastName())
+                    .tenant(user.getTenant())
+                    .status(UserStatus.ACTIVE)
+                    .build();
+            });
+
+            UserResponse response = manageUserService.createUser(command);
+
+            assertThat(response).isNotNull();
+            assertThat(response.getEmail()).isEqualTo("same-tenant@example.com");
+            assertThat(response.getTenantId()).isEqualTo(TENANT_A.toString());
+            verify(userRepository).save(any(User.class));
+        }
+
+        @Test
+        @DisplayName("Should let ROOT create a user in another tenant")
+        void shouldLetRootCreateUserInAnotherTenant() {
+            CreateUserCommand command = CreateUserCommand.builder()
+                .email("root-created@example.com")
+                .password("Password123!")
+                .firstName("Jane")
+                .lastName("Smith")
+                .tenantId(TENANT_B.toString())
+                .build();
+
+            when(rbacService.isRoot()).thenReturn(true);
+            when(tenantRepository.findById(TENANT_B))
+                .thenReturn(Optional.of(Tenant.builder().id(TENANT_B).name("B").build()));
+            when(userRepository.countByTenantId(TENANT_B)).thenReturn(0L);
+            when(userRepository.existsByEmail("root-created@example.com")).thenReturn(false);
+            when(passwordEncoder.encode("Password123!")).thenReturn(VALID_BCRYPT_HASH);
+            when(userRepository.save(any(User.class))).thenAnswer(inv -> {
+                User user = inv.getArgument(0);
+                return User.builder()
+                    .id(UUID.randomUUID())
+                    .email(user.getEmail())
+                    .firstName(user.getFirstName())
+                    .lastName(user.getLastName())
+                    .tenant(user.getTenant())
+                    .status(UserStatus.ACTIVE)
+                    .build();
+            });
+
+            UserResponse response = manageUserService.createUser(command);
+
+            assertThat(response).isNotNull();
+            assertThat(response.getTenantId()).isEqualTo(TENANT_B.toString());
+            verify(userRepository).save(any(User.class));
+        }
 
         @Test
         @DisplayName("Should create user successfully")
@@ -463,6 +596,35 @@ class ManageUserServiceTest {
             // Then
             verify(userRepository).findById(userId);
             verify(userRepository).delete(existingUser);
+        }
+
+        @Test
+        @DisplayName("Should enqueue FACE and VOICE biometric-template deletion with the soft delete")
+        void shouldEnqueueBiometricDeletionForBothMethods() {
+            when(tenantScopeResolver.currentScope()).thenReturn(null);
+            when(userRepository.findById(userId)).thenReturn(Optional.of(existingUser));
+
+            manageUserService.deleteUser(userId.toString());
+
+            var inOrder = inOrder(userRepository, biometricDeletionOutbox);
+            inOrder.verify(userRepository).delete(existingUser);
+            verify(biometricDeletionOutbox).enqueue(userId,
+                    com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort.Method.FACE);
+            verify(biometricDeletionOutbox).enqueue(userId,
+                    com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort.Method.VOICE);
+            verifyNoMoreInteractions(biometricDeletionOutbox);
+        }
+
+        @Test
+        @DisplayName("Should NOT enqueue biometric deletion when the user does not exist")
+        void shouldNotEnqueueWhenUserMissing() {
+            UUID nonExistentId = UUID.randomUUID();
+            when(userRepository.findById(nonExistentId)).thenReturn(Optional.empty());
+
+            assertThatThrownBy(() -> manageUserService.deleteUser(nonExistentId.toString()))
+                .isInstanceOf(UserNotFoundException.class);
+
+            verifyNoInteractions(biometricDeletionOutbox);
         }
 
         @Test

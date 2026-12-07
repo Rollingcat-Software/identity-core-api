@@ -13,6 +13,7 @@ import org.springframework.web.multipart.MultipartFile;
 import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Field;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -448,6 +449,26 @@ class BiometricServiceAdapterTest {
     }
 
     @Test
+    @DisplayName("enrollEmbedding omits a blank tenant_id from the JSON body")
+    void enrollEmbedding_blankTenant_isOmitted() {
+        // Mirrors verifyEmbedding_blankTenant_isOmitted: a blank/whitespace
+        // tenant must NOT be serialized (the adapter's embeddingBody drops it),
+        // so the bio /enroll-embedding store derives tenant scope from elsewhere
+        // rather than persisting an empty "tenant_id".
+        mockServer.expect(requestTo(BIO_URL + "/enroll-embedding"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(req -> {
+                    String body = bodyAsString(req);
+                    assertThat(body).contains("\"embedding\"");
+                    assertThat(body).doesNotContain("\"tenant_id\"");
+                })
+                .andRespond(withSuccess("{\"success\":true}", MediaType.APPLICATION_JSON));
+
+        adapter.enrollEmbedding("  ", USER_ID, EMBEDDING);
+        mockServer.verify();
+    }
+
+    @Test
     @DisplayName("enrollEmbedding maps bio unreachable to a fail-closed error map")
     void enrollEmbedding_unreachable_failsClosed() {
         mockServer.expect(requestTo(BIO_URL + "/enroll-embedding"))
@@ -457,6 +478,96 @@ class BiometricServiceAdapterTest {
                 });
 
         var result = adapter.enrollEmbedding(TENANT_ID, USER_ID, EMBEDDING);
+
+        assertThat(result).containsEntry("success", false);
+        mockServer.verify();
+    }
+
+    // --- client-side VOICE embedding (audit H3, GPU-less) ---
+
+    @Test
+    @DisplayName("verifyVoiceEmbedding posts user_id + embedding (+tenant_id) to /voice/verify-embedding")
+    void verifyVoiceEmbedding_postsJson() {
+        mockServer.expect(requestTo(BIO_URL + "/voice/verify-embedding"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(req -> {
+                    String body = bodyAsString(req);
+                    assertThat(body).contains("\"user_id\"").contains(USER_ID.toString());
+                    assertThat(body).contains("\"embedding\"")
+                            .contains("0.11").contains("-0.22").contains("0.33");
+                    assertThat(body).contains("\"tenant_id\"").contains(TENANT_ID);
+                })
+                .andRespond(withSuccess("{\"verified\":true}", MediaType.APPLICATION_JSON));
+
+        var result = adapter.verifyVoiceEmbedding(TENANT_ID, USER_ID, EMBEDDING);
+
+        assertThat(result).containsEntry("verified", true);
+        mockServer.verify();
+    }
+
+    @Test
+    @DisplayName("verifyVoiceEmbedding maps a bio 4xx to a fail-closed error map")
+    void verifyVoiceEmbedding_4xx_failsClosed() {
+        mockServer.expect(requestTo(BIO_URL + "/voice/verify-embedding"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators
+                        .withStatus(org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY)
+                        .body("{\"detail\":\"embedding must have exactly 256 elements\"}")
+                        .contentType(MediaType.APPLICATION_JSON));
+
+        var result = adapter.verifyVoiceEmbedding(TENANT_ID, USER_ID, EMBEDDING);
+
+        assertThat(result).containsEntry("success", false);
+        mockServer.verify();
+    }
+
+    @Test
+    @DisplayName("enrollVoiceEmbedding posts user_id + embedding + optimize to /voice/enroll-embedding")
+    void enrollVoiceEmbedding_postsJsonWithOptimize() {
+        mockServer.expect(requestTo(BIO_URL + "/voice/enroll-embedding"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(req -> {
+                    String body = bodyAsString(req);
+                    assertThat(body).contains("\"user_id\"").contains(USER_ID.toString());
+                    assertThat(body).contains("\"embedding\"").contains("0.11");
+                    assertThat(body).contains("\"tenant_id\"").contains(TENANT_ID);
+                    assertThat(body).contains("\"optimize\":true");
+                })
+                .andRespond(withSuccess("{\"success\":true}", MediaType.APPLICATION_JSON));
+
+        var result = adapter.enrollVoiceEmbedding(TENANT_ID, USER_ID, EMBEDDING, true);
+
+        assertThat(result).containsEntry("success", true);
+        mockServer.verify();
+    }
+
+    @Test
+    @DisplayName("enrollVoiceEmbedding omits a blank tenant_id and defaults optimize=false")
+    void enrollVoiceEmbedding_blankTenant_omitted() {
+        mockServer.expect(requestTo(BIO_URL + "/voice/enroll-embedding"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(req -> {
+                    String body = bodyAsString(req);
+                    assertThat(body).contains("\"embedding\"");
+                    assertThat(body).doesNotContain("\"tenant_id\"");
+                    assertThat(body).contains("\"optimize\":false");
+                })
+                .andRespond(withSuccess("{\"success\":true}", MediaType.APPLICATION_JSON));
+
+        adapter.enrollVoiceEmbedding("  ", USER_ID, EMBEDDING, false);
+        mockServer.verify();
+    }
+
+    @Test
+    @DisplayName("enrollVoiceEmbedding maps bio unreachable to a fail-closed error map")
+    void enrollVoiceEmbedding_unreachable_failsClosed() {
+        mockServer.expect(requestTo(BIO_URL + "/voice/enroll-embedding"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(req -> {
+                    throw new org.springframework.web.client.ResourceAccessException("connection refused");
+                });
+
+        var result = adapter.enrollVoiceEmbedding(TENANT_ID, USER_ID, EMBEDDING, false);
 
         assertThat(result).containsEntry("success", false);
         mockServer.verify();
@@ -495,6 +606,25 @@ class BiometricServiceAdapterTest {
 
         assertThat(result).containsEntry("session_id", PUZZLE_SESSION_ID);
         assertThat(result).containsKey("challenges");
+        mockServer.verify();
+    }
+
+    @Test
+    @DisplayName("createPuzzleSession(…, requireIdentityBinding) sends require_identity_binding; the 5-arg form omits it")
+    void createPuzzleSession_bindingFlag() {
+        mockServer.expect(requestTo(BIO_URL + "/liveness/puzzle-session"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(req -> assertThat(bodyAsString(req)).contains("\"require_identity_binding\":false"))
+                .andRespond(withSuccess("{\"session_id\":\"" + PUZZLE_SESSION_ID + "\",\"challenges\":[]}",
+                        MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(BIO_URL + "/liveness/puzzle-session"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(req -> assertThat(bodyAsString(req)).doesNotContain("require_identity_binding"))
+                .andRespond(withSuccess("{\"session_id\":\"" + PUZZLE_SESSION_ID + "\",\"challenges\":[]}",
+                        MediaType.APPLICATION_JSON));
+
+        adapter.createPuzzleSession(PUZZLE_TENANT, USER_ID, List.of("blink"), 1, null, false);
+        adapter.createPuzzleSession(PUZZLE_TENANT, USER_ID, List.of("blink"), 1, null);
         mockServer.verify();
     }
 
@@ -629,6 +759,31 @@ class BiometricServiceAdapterTest {
     }
 
     @Test
+    @DisplayName("attested verdict sends include_trace_digest; the binding/plain verdicts never do")
+    void getPuzzleVerdict_attestedBinding_requestsTraceDigest() {
+        String url = BIO_URL + "/liveness/puzzle-session/" + PUZZLE_SESSION_ID + "/verdict";
+        mockServer.expect(requestTo(url))
+                .andExpect(req -> assertThat(bodyAsString(req))
+                        .contains("\"require_identity_binding\":true")
+                        .contains("\"include_trace_digest\":true"))
+                .andRespond(withSuccess("{\"verified\":true,\"binding_checked\":true,\"trace_digest\":\"ab\"}",
+                        MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(url))
+                .andExpect(req -> assertThat(bodyAsString(req)).doesNotContain("include_trace_digest"))
+                .andRespond(withSuccess("{\"verified\":true}", MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(url))
+                .andExpect(req -> assertThat(bodyAsString(req)).doesNotContain("include_trace_digest"))
+                .andRespond(withSuccess("{\"verified\":true}", MediaType.APPLICATION_JSON));
+
+        var attested = adapter.getPuzzleVerdictWithAttestedBinding(PUZZLE_SESSION_ID, USER_ID, PUZZLE_TENANT,
+                Map.of("t", 1L));
+        assertThat(attested).containsEntry("trace_digest", "ab");
+        adapter.getPuzzleVerdictWithBinding(PUZZLE_SESSION_ID, USER_ID, PUZZLE_TENANT, Map.of("t", 1L));
+        adapter.getPuzzleVerdict(PUZZLE_SESSION_ID, USER_ID, PUZZLE_TENANT);
+        mockServer.verify();
+    }
+
+    @Test
     @DisplayName("getPuzzleVerdict maps bio unreachable to a fail-closed error map")
     void getPuzzleVerdict_unreachable_failsClosed() {
         mockServer.expect(requestTo(BIO_URL + "/liveness/puzzle-session/" + PUZZLE_SESSION_ID + "/verdict"))
@@ -640,6 +795,88 @@ class BiometricServiceAdapterTest {
         var result = adapter.getPuzzleVerdict(PUZZLE_SESSION_ID, USER_ID, PUZZLE_TENANT);
 
         assertThat(result).containsEntry("success", false);
+        mockServer.verify();
+    }
+
+    @Test
+    @DisplayName("getPuzzleVerdictWithBinding adds require_identity_binding + binding_frame to the verdict body")
+    void getPuzzleVerdictWithBinding_postsBindingFrame() {
+        mockServer.expect(requestTo(BIO_URL + "/liveness/puzzle-session/" + PUZZLE_SESSION_ID + "/verdict"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(req -> {
+                    String body = bodyAsString(req);
+                    assertThat(body).contains("\"user_id\"").contains(USER_ID.toString());
+                    assertThat(body).contains("\"require_identity_binding\":true");
+                    assertThat(body).contains("\"binding_frame\"").contains("\"t\":42");
+                })
+                .andRespond(withSuccess("{\"verified\":true}", MediaType.APPLICATION_JSON));
+
+        var frame = new java.util.LinkedHashMap<String, Object>();
+        frame.put("t", 42L);
+        frame.put("f", java.util.List.of(1L, 2L, 3L));
+        var result = adapter.getPuzzleVerdictWithBinding(PUZZLE_SESSION_ID, USER_ID, PUZZLE_TENANT, frame);
+
+        assertThat(result).containsEntry("verified", true);
+        mockServer.verify();
+    }
+
+    @Test
+    @DisplayName("getPuzzleVerdict (no binding) does not send require_identity_binding")
+    void getPuzzleVerdict_noBindingFields() {
+        mockServer.expect(requestTo(BIO_URL + "/liveness/puzzle-session/" + PUZZLE_SESSION_ID + "/verdict"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(req -> assertThat(bodyAsString(req))
+                        .doesNotContain("require_identity_binding")
+                        .doesNotContain("binding_frame"))
+                .andRespond(withSuccess("{\"verified\":true}", MediaType.APPLICATION_JSON));
+
+        adapter.getPuzzleVerdict(PUZZLE_SESSION_ID, USER_ID, PUZZLE_TENANT);
+
+        mockServer.verify();
+    }
+
+    // ── delete: 404 = nothing enrolled (consumed by BiometricDeletionOutboxWorker) ──
+
+    @Test
+    @DisplayName("deleteFace maps bio 404 to notEnrolled=true (success stays false)")
+    void deleteFace_404_flagsNotEnrolled() {
+        mockServer.expect(requestTo(BIO_URL + "/enroll/" + USER_ID))
+                .andExpect(method(HttpMethod.DELETE))
+                .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators
+                        .withStatus(org.springframework.http.HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"detail\":\"No enrollment found\"}"));
+
+        var result = adapter.deleteFace(USER_ID);
+
+        assertThat(result).containsEntry("success", false).containsEntry("notEnrolled", true);
+        mockServer.verify();
+    }
+
+    @Test
+    @DisplayName("deleteVoice success passes the bio body through")
+    void deleteVoice_success() {
+        mockServer.expect(requestTo(BIO_URL + "/voice/" + USER_ID))
+                .andExpect(method(HttpMethod.DELETE))
+                .andRespond(withSuccess("{\"success\":true}", MediaType.APPLICATION_JSON));
+
+        var result = adapter.deleteVoice(USER_ID);
+
+        assertThat(result).containsEntry("success", true);
+        mockServer.verify();
+    }
+
+    @Test
+    @DisplayName("deleteVoice bio 500 is an error WITHOUT notEnrolled (so the outbox retries)")
+    void deleteVoice_500_isRetryableError() {
+        mockServer.expect(requestTo(BIO_URL + "/voice/" + USER_ID))
+                .andExpect(method(HttpMethod.DELETE))
+                .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators
+                        .withServerError());
+
+        var result = adapter.deleteVoice(USER_ID);
+
+        assertThat(result).containsEntry("success", false).doesNotContainKey("notEnrolled");
         mockServer.verify();
     }
 }

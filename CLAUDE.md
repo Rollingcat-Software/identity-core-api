@@ -20,29 +20,38 @@ Key facts after the merge:
 - **Unit suite is GREEN: `mvn -o test` → 1670 run / 0 fail / 0 error / 67 skip.** (Run on
   JDK 21 — the default `java` on PATH is JDK 8 and will fail. The 67 skipped are
   Testcontainers/DB integration tests, not runnable with Docker off.)
-- **Integration lane is PRE-EXISTING BROKEN.** `Integration tests (Testcontainers)` is one
-  of the two required status checks on `main` and is broadly red in CI
-  (`AuthenticationFlowIntegrationTest`, `UserApiIntegrationTest`, `CrossTenantIsolationIT`).
-  This is environmental and predates these PRs. **`enforce_admins=false` on `main`, so
-  admin-merge (`--admin`) is the current norm** until the lane is restored — the
-  integration safety-net is effectively down. Tracked as `TODO.md` [P0].
+- **Integration lane RESTORED — GREEN (2026-06-12, PR #221).** `Integration tests
+  (Testcontainers)` now passes **94 run / 0 fail / 0 error / 0 skip**, so BOTH required
+  checks on `main` (`Maven test (unit)` + `Integration tests (Testcontainers)`) are green
+  and **`--admin` is no longer needed for api merges.** The red was NOT environmental —
+  it was test-only staleness + a latent CI-guard bug. Fixes
+  (all test/CI-only, NO production change): (1) #220 Instant→Timestamp fixture; (2) stale
+  `CrossTenantIsolationIT.superAdminNoHeader_crossTenant` ×6 — they predate PR #134's
+  `@Filter(tenantFilter)` rollout, so a header-less ROOT now scopes to HOME (NOT a leak),
+  test updated + true cross-tenant proven via explicit `TenantFilterBypass`; (3) register
+  ITs got `EmailDomainNotAllowed` → `app.default-tenant-slug` points at a test-only
+  `default` catch-all tenant (`db/test-fixtures/V86_5__…`, single-step PASSWORD flow);
+  (4) 429 cascade → reset per-IP rate-limit buckets `@BeforeEach`; (5) register expects
+  201 (not 200), logout is authenticated + 204 (not anon 200); (6) the CI guard now sums
+  JUnit `@Nested` surefire shards. **Do NOT use the `system` tenant as the IT catch-all**
+  — V29 gives it a 2-step PASSWORD+EMAIL_OTP flow, so login returns an MFA challenge.
 - **ArchUnit `entity.User` boundary baseline was refrozen** during the #211 merge
   (18 stale lines removed, 0 grandfathered) — a legitimate refreeze of a line-number
   baseline that had drifted against `main`, not a suppression of new violations.
 - **`.env.hetzner` is now untracked + gitignored.** The leaked blob (`f9f0f2d`) holds
   STALE GCP-era creds (verified by SHA-256 fingerprint), NOT live secrets — live secrets
   are in the never-committed `.env.prod`. Emergency rotation was NOT required (verified);
-  the 2026-06-06 runbook stands as the procedure for any future *live* leak.
+  the 2026-06-06 rotation procedure stands for any future *live* leak. The history-purge
+  of the dead blobs is tracked as an owner decision in FIVUCSAS#197.
 
-See `CHANGELOG.md` 2026-06-07 + `docs/findings/2026-06-07-tests-and-security.md` /
-`docs/findings/2026-06-07-authz-idor-fixes.md`.
+See `CHANGELOG.md` 2026-06-07 for the authz-IDOR / test / security details.
 
 ## Current test state (2026-06-07)
 
 `mvn -o test` (JDK 21 — the default `java` on PATH is JDK 8 and will fail) is **GREEN:
 1670 run, 0 failures, 0 errors, 67 skipped** (post-#211; the #210 session reported 1648
 before #211's tests landed). The 67 skipped are Testcontainers/DB
-integration tests (`*IntegrationTest`, `*MigrationTest`, `TenantRlsRegressionTest`,
+integration tests (`*IntegrationTest`, `*MigrationTest`, `TenantRlsRegressionIT`,
 `SoftDeletePurgeJobConcurrencyTest`, DB-gated `AuthControllerTest` cases) — **not
 runnable without Docker**; verify them in CI (self-hosted runner), not on a Docker-off
 box. ArchUnit boundary tests run as ordinary unit tests (no DB) and are green.
@@ -50,8 +59,7 @@ box. ArchUnit boundary tests run as ordinary unit tests (no DB) and are green.
   MUST pass `Locale.ROOT` (`i → İ` corruption). `domain.model.NfcSerial` is now compliant.
 - **Known fixed (2026-06-07)**: the 3 WebAuthn test failures from the
   `completeEnrollment` → `autoBindEnrollment` rename are resolved (test updated to the
-  current production API; production unchanged). See `CHANGELOG.md` 2026-06-07 +
-  `docs/findings/2026-06-07-tests-and-security.md`.
+  current production API; production unchanged). See `CHANGELOG.md` 2026-06-07.
 - **Security note**: the git-tracked `.env.hetzner` leak (`f9f0f2d` on `origin/main`)
   holds STALE GCP-era creds (verified by SHA-256 fingerprint), NOT live secrets — live
   secrets are in the never-committed `.env.prod`. Emergency rotation was NOT required;
@@ -68,6 +76,21 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod up -d identity-co
 ```
 
 **Always use `--env-file .env.prod`** on VPS. Runs on port 8080. Swagger at `/swagger-ui.html`.
+
+**No local edits in the prod checkout.** Prod-only values go in `.env.prod` and are
+forwarded by `${VAR:-default}` in `docker-compose.prod.yml`. Production sets
+`FEATURE_EMAIL_VERIFICATION_ENABLED=false` and `MANAGEMENT_HEALTH_MAIL_ENABLED=false` there
+(they used to be uncommitted edits of the compose file).
+
+**Production deploys are pulled by the mordecai deployer (2026-11-04).** The GitHub
+`Deploy to Hetzner` workflow (`deploy-hetzner.yml`) was removed: it SSHed to the
+decommissioned Hetzner box or waited for a self-hosted runner, which a public repository
+must not have. The `fivucsas-deployer` container on mordecai (FIVUCSAS `infra/deployer/`)
+fast-forwards `/opt/projects/fivucsas/identity-core-api` to the newest `main` commit whose
+`CI` push run succeeded, rebuilds, health-checks and rolls back on failure; no
+GitHub secret or runner is involved. A commit whose files are all outside the `ci.yml`
+push `paths:` runs no CI and ships with the next green commit. Pause with
+`docker exec fivucsas-deployer touch /state/PAUSED.identity-core-api`; see that README for the rest.
 
 ## Key Directories
 
@@ -91,6 +114,27 @@ not a real biometric. The `AuthMethodType.FINGERPRINT` enum value is retained
 
 ## Key Patterns
 
+- **Biometric erasure on user delete (transactional outbox, V87, 2026-11-02)**: `ManageUserService.deleteUser` enqueues FACE + VOICE rows in `biometric_deletion_outbox` in the SAME tx as the soft delete (and `SoftDeletePurgeJob` re-enqueues idempotently before a hard purge). `BiometricDeletionOutboxWorker` (ShedLock, 60 s) drains via `BiometricServicePort.deleteFace/deleteVoice`; bio 404 = nothing enrolled = done (adapter flags `notEnrolled`), other failures retry with `60 s * 2^attempts` backoff capped 6 h, parking after 10 attempts. Port `BiometricDeletionOutboxPort` / adapter `BiometricDeletionOutboxAdapter`. No FK to `users` (must survive the purge); `UNIQUE(user_id, method)` makes enqueue idempotent. Kill-switch `APP_BIOMETRIC_DELETION_OUTBOX_ENABLED` (default `true`; `false` only pauses draining). **Any new user-delete path must enqueue here too.** Purge default (`APP_PURGE_SOFT_DELETE_ENABLED=false`) is unchanged.
+- **Login connection budget (#285, 2026-11-09)**: a login thread holds at most ONE pooled connection and none during outbound HTTP. `AuthenticateUserService.execute` is NOT `@Transactional`; it runs short transactions through `application.service.transaction.TransactionRunner` and queues audit writes as `DeferredEffects` (`afterCompletion` = also after rollback, for failed-login rows; `afterCommit` = success only). `TransactionRunner.inTransaction` joined to a caller's tx hands its effects to that tx (they run after the outer commit / rollback). `EnrollmentHealthService.validateEnrollments` reads in its own short REQUIRES_NEW tx (isolated from a transactional caller, as before), probes bio with no tx, revokes in its own tx. A PASSWORD Layer-1 commits `last_login_at` in the first-factor tx and clears the PASSWORD factor's strikes (K3) right after it commits; the factor-lock check reads inside that tx and defers its audit and expired-lock clear; an identifier-first Layer-1 never resets strikes in `/auth/login` (no factor verified) and records `last_login_at` with the MFA session. `spring.jpa.open-in-view=false` and `LoginOpenInViewConfig` re-adds open-in-view for every path except `/api/v1/auth/login` (the tenant-filter aspects need a request-bound EntityManager for repository calls outside a transaction elsewhere). Never call a REQUIRES_NEW method or the bio service from inside a login transaction; `LoginConnectionPoolIT` (pool 2, 6 concurrent logins) guards it. Not yet applied to `/auth/login/begin`, `/auth/mfa/step` and `/login/preflight` (#285 stays open for them).
+- **Biometric enrollment-probe (login triage F2/F7/F9, 2026-06-12)**: `EnrollmentHealthService.hasBiometricData(FACE/VOICE)` no longer FAKES enrollment as always-present when the bio service is merely reachable (the old behaviour routed un-enrolled users into a VOICE step that could never pass → "No voice enrollment found" → generic "Doğrulama başarısız"; FACE was masked because most users did enroll). It now asks the biometric-processor whether a template REALLY exists via `BiometricServicePort.{voiceEnrollmentExists(userId), faceEnrollmentExists(userId, tenantId)}` → bio `GET /voice|/face/{userId}/exists`. **Tri-state**: definitive `TRUE`→enrolled; definitive `FALSE`→not-enrolled (the stale row is auto-revoked by `validateEnrollments`, so it stops being offered/auto-picked); `null` (UNKNOWN = bio OUTAGE: transport/5xx)→**fail-OPEN** (return true) so an outage never locks everyone out. Face probe is tenant-scoped (resolved via `userJpaRepository.findTenantIdById`) for verify-path parity. **KILL-SWITCH**: `app.auth.enrollment-probe.enabled` (`APP_AUTH_ENROLLMENT_PROBE_ENABLED`, default `true` = the fix). Set `false` to instantly revert to the legacy "trust the enrollment row if the bio service is reachable" behaviour with NO redeploy. **Prod rollout = deploy bio FIRST (the existence endpoints), then identity.**
+- **Attested puzzle binding (2026-11-02, `app.auth.attested-binding` + `-tenants`, default OFF):**
+  real split-capture binding for the NATIVE Android app via hardware Key Attestation. CREATE
+  issues a single-use `attestation_challenge`; the PUZZLE step (when `alsoMatchFaceIdentity`)
+  then requires an attested EC P-256 key (TEE/StrongBox, genuine release-signed
+  `com.fivucsas.mobile`, verified boot, locked, not revoked) that signed (session, nonce,
+  embedding, bio `trace_digest`, binding frame); the matched embedding is exactly the signed
+  one. Browsers cannot attest ⇒ a bound PUZZLE step from the web fails closed for tenants with
+  the flag on. Set `APP_AUTH_ATTESTATION_ANDROID_SIGNING_CERT_SHA256` first (empty ⇒ reject
+  all). Design + residual risks (leaked keybox, HAL camera injection, deepfake into the real
+  camera): `docs/ATTESTED_PUZZLE_BINDING.md`.
+- **PUZZLE contract v2 guards (2026-11-01, bio flag `PUZZLE_TRACE_V2_ENABLED` default OFF):**
+  `PuzzleSessionGuardPort` (Redis) caps bio puzzle-session CREATEs at 3 per MFA session
+  token (4th → 429; store down → 503 fail-closed) and records the trace contract bio
+  advertised at CREATE. `PuzzleVerifyMfaStepHandler`: when identity-binding is required,
+  the step needs bio `binding_checked: true` unless CREATE recorded v1 (flag-OFF legacy);
+  a malformed/missing `binding_frame` fails in identity AND consumes the bio session.
+  Wording: this is a **binding-frame consistency check** (client frame vs client trace),
+  NOT proof the embedding came from the live capture; a modified client can pass it.
 - **N-step MFA**: JWT deferred until all steps complete. `POST /auth/mfa/step` with session token. RFC 8176 `amr` claim.
 - **WebAuthn base64**: `decodeBase64()` normalizes standard→URL-safe. NEVER use `Base64.getUrlDecoder()` on frontend data.
 - **Session path handlers**: Accept BOTH old and new field names for backward compatibility (B1-B6).
@@ -280,6 +324,58 @@ signal the web login UI reads to switch on the **identifier-first** experience
 `engineActive=false` keeps the legacy single-screen email+password form, so the
 UI redesign reverts with the env flag and no web redeploy.
 
+### Client-side embedding kill-switches — FACE + VOICE (default OFF)
+
+Two independent gates route a precomputed client-computed embedding to the
+biometric-processor's embedding endpoints instead of uploading the raw
+image/audio (privacy + GPU-less; the raw media never leaves the device). The CODE
+default for both is OFF, BUT production `.env.prod` sets `APP_AUTH_CLIENT_SIDE_EMBEDDING=true`
+→ **FACE client-side embedding IS the production default** (enroll + verify, verified
+2026-06-14); VOICE stays OFF (legacy server-side path, byte-identical). Both flip WITHOUT a
+redeploy, and support per-tenant canary. **Both MUST be passed via the compose
+`environment:` block** (the service uses an explicit block, NOT `env_file:` — a
+var only in `.env.prod` is silently dropped; this exact gap once broke the face
+flag).
+The same applies to the puzzle layer: `APP_AUTH_PUZZLE_LAYER` / `APP_AUTH_PUZZLE_LAYER_TENANTS`
+(`app.auth.puzzle-layer[-tenants]`) are now forwarded in the compose `environment:` block
+(default `false` / empty = unchanged prod behaviour).
+
+- **FACE** — `ClientSideEmbeddingPolicy` (`app.auth.client-side-embedding`):
+  `FaceVerifyMfaStepHandler` + `BiometricController.enrollFaceEmbedding` route a
+  512-d Facenet512 vector to bio `/verify-embedding` / `/enroll-embedding`.
+  Env: `APP_AUTH_CLIENT_SIDE_EMBEDDING(_TENANTS)`.
+- **VOICE (audit H3, GPU-less)** — `ClientSideVoiceEmbeddingPolicy`
+  (`app.auth.client-side-voice-embedding`): `VoiceVerifyMfaStepHandler` (reads
+  the `embedding` key off the MFA `data` map when ON, else the legacy `voiceData`)
+  + `BiometricController.enrollVoiceEmbedding`
+  (`POST /api/v1/biometric/voice/enroll-embedding/{userId}`,
+  `VoiceEnrollEmbeddingRequest`, 256-length-validated, fail-closed when OFF) route
+  a 256-d Resemblyzer speaker vector to bio `/voice/verify-embedding` /
+  `/voice/enroll-embedding`. Env:
+  `APP_AUTH_CLIENT_SIDE_VOICE_EMBEDDING(_TENANTS)`.
+
+SECURITY: an embedding carries no media, so the bio side cannot run
+liveness/replay on it. For FACE this is now a server rule (gap Ü2,
+`FaceEmbeddingLivenessPolicy`, `app.auth.face-embedding-liveness.mode` =
+`OFF | AUDIT | ENFORCE`, env `APP_AUTH_FACE_EMBEDDING_LIVENESS_MODE`, canary
+`APP_AUTH_FACE_EMBEDDING_LIVENESS_ENFORCE_TENANTS`, default **AUDIT**): the only accepted
+liveness evidence is a PUZZLE completed EARLIER in the same MFA session whose ATTESTED identity
+binding passed on EXACTLY this embedding (the PUZZLE pins its SHA-256 in
+`mfa_sessions.liveness_embedding_sha256`, V88, only when `app.auth.attested-binding` is on for
+the tenant; a liveness-only or non-attested bound PUZZLE, or a different vector, is unpaired).
+The ENFORCE enroll exemption for another user needs TENANT_ADMIN/ROOT + `biometric:enroll` +
+`canManageUser(subject)`; the permission alone (seeded USER role has it) is not enough. The enroll mode is decided on the principal's tenant, never the body
+`tenant_id`. AUDIT only audits (`FACE_EMBEDDING_UNPAIRED` / `FACE_EMBEDDING_PAIRED`); ENFORCE re-routes an unpaired embedding to the image path when
+the payload also has an image, else returns the non-terminal `FACE_IMAGE_REQUIRED` status
+(no strike/advance), and refuses a self-service embedding enroll with 409
+`FACE_IMAGE_REQUIRED`. Do not set ENFORCE before the web-app handles that status and the
+mobile clients are checked — see `docs/FACE_EMBEDDING_LIVENESS.md`. VOICE embeddings still
+have no such rule. **Rollout ordering:** flip this (identity) flag
+ON BEFORE the web `VITE_CLIENT_SIDE_*_EMBEDDING` flag (web-ON + identity-OFF
+breaks the factor). The VOICE web preprocessing port is still a documented
+scaffold (browser mel+VAD not yet parity-validated — see biometric-processor
+`docs/design/VOICE_CLIENT_EMBEDDING_SPEC.md`); keep the voice flag OFF until it is.
+
 ### Operator reality — 2026-05-30 stabilize-&-harden backlog (P1-1 + P1-5, DEPLOYED)
 
 - **P1-1 — cross-tenant isolation ITs are now a CI gate (PR #155/#156).** The
@@ -348,16 +444,18 @@ UI redesign reverts with the env flag and no web redeploy.
   right after a trigger-populated insert no longer flushes `identity_id=NULL` (V70 is NOT NULL).
   Nothing persists the association (account-linking = native query; seeds = raw JDBC), so it is
   safe. Pattern: never let a JPA association OWN a column a DB trigger/native query owns.
-- **Integration-test gate — one-time exception + being genuinely greened.** The
+- **Integration-test gate — NOW GREEN (2026-06-12, PR #221); historical context below.**
+  → See the **"Integration lane RESTORED"** bullet at the top of this file. The gate is
+  green (94/0/0) and `--admin` is no longer needed. The history: the
   `Integration tests (Testcontainers)` gate is REQUIRED (P1-1, #155) but was NEVER green
   (deep pre-existing test-infra rot). The operator authorized a **ONE-TIME admin-merge
   exception** for the four orthogonal auth PRs (#159/#160/#161 + web #137), with manual
   cross-tenant staging smoke; the gate stays REQUIRED for everyone else. PR #160 began
   genuinely greening it (RSA ephemeral in the integration profile, IT NOT-NULL slug, dup
   tenant slug, JWT secret length, Redis service, `identity_id` seeding, `User.identity`
-  entity fix + teardown soft-deletes). Remaining causes tracked: `java.time.Instant` JDBC
-  bind in seeds, `unique_tenant_email` seed collisions, CI not running bio `:8001` / Redis
-  `:6379`. **Do NOT treat the gate as trustworthy until that task closes.** This Hetzner box
+  entity fix + teardown soft-deletes); #220 fixed the Instant→Timestamp fixture; **#221
+  finished it** (stale cross-tenant expectations, default-tenant catch-all, rate-limit
+  isolation, 201/204 status fixes, `@Nested` surefire-guard fix). This Hetzner box
   cannot run Testcontainers ITs (no Docker socket for TC in the sandboxed shell) — verify
   ITs via CI.
 - **Identity & account-linking Phases 1-5 ALL DEPLOYED + ROOT role/user_type
@@ -595,6 +693,6 @@ UI redesign reverts with the env flag and no web redeploy.
 - **web-app** (React) consumes this API
 - **SMTP**: `smtp.hostinger.com:587`, sender `info@fivucsas.com`, creds in `.env.prod`
 
-See `TODO.md` for the active backlog (incl. the [P0] integration-CI restore + #211
-deferred follow-ups). The historical 49-item integration audit is archived at
-`docs/archive/TODO.md`.
+Active backlog and follow-ups are tracked as GitHub issues on
+`Rollingcat-Software/identity-core-api` (the #211 deferred authz follow-ups are
+#231 FORCE-RLS + #232 target-aware `RbacPermissionEvaluator`).

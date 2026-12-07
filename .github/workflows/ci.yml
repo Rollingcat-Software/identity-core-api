@@ -7,12 +7,16 @@ on:
       - 'src/**'
       - 'pom.xml'
       - '.github/workflows/ci.yml'
+      - 'Dockerfile*'
+      - 'docker-compose.prod.yml'
   pull_request:
     branches: [main]
     paths:
       - 'src/**'
       - 'pom.xml'
       - '.github/workflows/ci.yml'
+      - 'Dockerfile*'
+      - 'docker-compose.prod.yml'
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -133,40 +137,26 @@ jobs:
         # gate; here we only care that the isolation ITs pass.
         run: mvn -B -ntp -Dtest='*IntegrationTest,*IT' -DfailIfNoTests=true -Djacoco.skip=true verify
 
+      - name: Self-test the IT-executed gate (fault injection on real Surefire reports)
+        run: scripts/ci/test-assert-its-executed.sh
+
       - name: Assert tenant-isolation ITs actually executed (not skipped)
         # Defense against a silent regression where the ITs compile but get
         # skipped (e.g. RUN_INTEGRATION unset, or a rename drops them from the
-        # filter). Each named IT must have produced a surefire report with at
-        # least one run test and zero skips of the whole class.
+        # filter). Each named IT must have executed at least one test, counting
+        # tests - skipped across its top-level and @Nested surefire reports. An
+        # unset class-level @EnabledIfEnvironmentVariable yields tests="N"
+        # skipped="N", not tests="0", so skips must be subtracted.
         run: |
-          set -euo pipefail
-          reports=target/surefire-reports
-          required=(
-            CrossTenantIsolationIT
-            TenantSwitcherIsolationIT
-            IdentityBiometricConsentIT
-            IdentityBackfillIT
-            RoleUnificationBackfillIT
-          )
-          fail=0
-          for it in "${required[@]}"; do
-            f="$reports/TEST-com.fivucsas.identity."*".$it.xml"
-            # shellcheck disable=SC2086
-            match=$(ls $f 2>/dev/null | head -1 || true)
-            if [ -z "$match" ]; then
-              echo "::error::$it produced no surefire report — it did NOT run (RUN_INTEGRATION gating or -Dtest filter broke)"
-              fail=1
-              continue
-            fi
-            tests=$(grep -oP 'testsuite[^>]*\btests="\K[0-9]+' "$match" | head -1 || echo 0)
-            if [ "${tests:-0}" -lt 1 ]; then
-              echo "::error::$it ran 0 tests (report: $match)"
-              fail=1
-            else
-              echo "OK: $it executed ($tests test(s))"
-            fi
-          done
-          exit $fail
+          scripts/ci/assert-its-executed.sh target/surefire-reports \
+            CrossTenantIsolationIT \
+            CrossTenantEnrollmentHttpIT \
+            TenantRlsRegressionIT \
+            TenantSwitcherIsolationIT \
+            IdentityBiometricConsentIT \
+            IdentityBackfillIT \
+            RoleUnificationBackfillIT \
+            LoginConnectionPoolIT
 
       - name: Upload surefire reports on failure
         if: failure()

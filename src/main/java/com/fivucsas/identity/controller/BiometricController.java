@@ -8,6 +8,7 @@ import com.fivucsas.identity.application.dto.command.RegisterStepUpDeviceRequest
 import com.fivucsas.identity.application.dto.command.StepUpChallengeRequest;
 import com.fivucsas.identity.application.dto.command.StepUpVerifyRequest;
 import com.fivucsas.identity.application.dto.command.VerifyBiometricCommand;
+import com.fivucsas.identity.application.dto.command.VoiceEnrollEmbeddingRequest;
 import com.fivucsas.identity.application.dto.response.BiometricResponse;
 import com.fivucsas.identity.application.dto.response.DeviceResponse;
 import com.fivucsas.identity.application.dto.response.StepUpChallengeResponse;
@@ -18,6 +19,7 @@ import com.fivucsas.identity.application.port.input.StepUpAuthUseCase;
 import com.fivucsas.identity.application.port.input.VerifyBiometricUseCase;
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
 import com.fivucsas.identity.application.service.ClientSideEmbeddingPolicy;
+import com.fivucsas.identity.application.service.ClientSideVoiceEmbeddingPolicy;
 import com.fivucsas.identity.application.service.EnrollBiometricService;
 import com.fivucsas.identity.domain.exception.UnauthorizedException;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
@@ -67,6 +69,10 @@ public class BiometricController {
     // path, so when the policy is OFF for the tenant the request is rejected
     // rather than silently falling through (there is no image to legacy-enroll).
     private final ClientSideEmbeddingPolicy clientSideEmbeddingPolicy;
+    // Audit H3 (GPU-less voice): gates the JSON client-side-voice-embedding enroll
+    // endpoint, same fail-closed contract as the face policy above (no audio to
+    // legacy-enroll). Separate policy ⇒ independent voice/face kill-switches.
+    private final ClientSideVoiceEmbeddingPolicy clientSideVoiceEmbeddingPolicy;
 
     // #11 (2026-05-21): cap inbound voice payloads. Previously the voice-enroll
     // path only null/blank-checked voiceData, so an oversized base64 blob would
@@ -96,7 +102,7 @@ public class BiometricController {
 
     @PostMapping(value = "/api/v1/biometric/enroll/{userId}", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @Operation(summary = "Enroll user's face biometric data")
-    @PreAuthorize("hasAuthority('biometric:enroll') or @userSecurityService.isCurrentUser(#userId)")
+    @PreAuthorize("(hasAuthority('biometric:enroll') and @rbac.canAccessUser(#userId)) or @userSecurityService.isCurrentUser(#userId)")
     public ResponseEntity<BiometricVerificationResponse> enrollFace(
             @PathVariable UUID userId,
             @RequestParam("image") MultipartFile image,
@@ -149,11 +155,20 @@ public class BiometricController {
      * and the service's routing decision can never disagree. The 512-length is
      * bean-validated ({@code 400} on a wrong-length / empty vector) BEFORE the
      * flag check, so a malformed payload is rejected regardless of the flag.</p>
+     *
+     * <p><b>Liveness (gap Ü2):</b> when {@code FaceEmbeddingLivenessPolicy} is
+     * ENFORCE for the tenant, a self-service embedding enroll is refused with
+     * {@code 409 {"code":"FACE_IMAGE_REQUIRED"}} (the client then enrolls with an
+     * image through {@link #enrollFace}, where bio can run enroll liveness). An
+     * administrator (TENANT_ADMIN or ROOT) holding {@code biometric:enroll} who
+     * may manage the subject (same tenant and outranks them, or ROOT) enrolling
+     * ANOTHER user stays allowed and is audited; holding the permission alone is
+     * not enough. AUDIT (the default) only audits.</p>
      */
     @PostMapping(value = "/api/v1/biometric/enroll-embedding/{userId}",
             consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(summary = "Enroll a client-computed 512-dim face embedding (privacy: image stays on device)")
-    @PreAuthorize("hasAuthority('biometric:enroll') or @userSecurityService.isCurrentUser(#userId)")
+    @PreAuthorize("(hasAuthority('biometric:enroll') and @rbac.canAccessUser(#userId)) or @userSecurityService.isCurrentUser(#userId)")
     public ResponseEntity<BiometricVerificationResponse> enrollFaceEmbedding(
             @PathVariable UUID userId,
             @Valid @RequestBody EnrollEmbeddingRequest request) {
@@ -183,6 +198,10 @@ public class BiometricController {
             .userId(userId.toString())
             .tenantId(tenantId)
             .embedding(request.embedding())
+            .onBehalfOfOtherUser(isOperatorEnrollingAnotherUser(userId))
+            // Gap Ü2: the liveness mode is decided on the PRINCIPAL's tenant,
+            // never on the body hint above (client-controlled).
+            .livenessTenantId(rbacService.getCurrentUserTenantId().map(UUID::toString).orElse(null))
             .build();
 
         BiometricResponse response = enrollBiometricUseCase.execute(command);
@@ -192,7 +211,7 @@ public class BiometricController {
 
     @PostMapping(value = "/api/v1/biometric/enroll/multi/{userId}", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @Operation(summary = "Multi-image face enrollment (2-5 images for stronger template)")
-    @PreAuthorize("hasAuthority('biometric:enroll') or @userSecurityService.isCurrentUser(#userId)")
+    @PreAuthorize("(hasAuthority('biometric:enroll') and @rbac.canAccessUser(#userId)) or @userSecurityService.isCurrentUser(#userId)")
     public ResponseEntity<Map<String, Object>> enrollFaceMulti(
             @PathVariable UUID userId,
             @RequestParam("files") List<MultipartFile> files,
@@ -218,7 +237,7 @@ public class BiometricController {
 
     @PostMapping(value = "/api/v1/biometric/verify/{userId}", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @Operation(summary = "Verify user's face against enrolled biometric data")
-    @PreAuthorize("hasAuthority('biometric:verify') or @userSecurityService.isCurrentUser(#userId)")
+    @PreAuthorize("(hasAuthority('biometric:verify') and @rbac.canAccessUser(#userId)) or @userSecurityService.isCurrentUser(#userId)")
     public ResponseEntity<BiometricVerificationResponse> verifyFace(
             @PathVariable UUID userId,
             @RequestParam("image") MultipartFile image,
@@ -249,7 +268,7 @@ public class BiometricController {
 
     @PostMapping("/api/v1/biometric/voice/enroll/{userId}")
     @Operation(summary = "Enroll user's voice biometric data")
-    @PreAuthorize("hasAuthority('biometric:enroll') or @userSecurityService.isCurrentUser(#userId)")
+    @PreAuthorize("(hasAuthority('biometric:enroll') and @rbac.canAccessUser(#userId)) or @userSecurityService.isCurrentUser(#userId)")
     public ResponseEntity<BiometricVerificationResponse> enrollVoice(
             @PathVariable UUID userId,
             @RequestBody Map<String, String> request) {
@@ -311,9 +330,72 @@ public class BiometricController {
             .build());
     }
 
+    /**
+     * CLIENT-SIDE-EMBEDDING voice enroll (audit H3, GPU-less). Stores the
+     * browser-computed 256-d Resemblyzer speaker embedding so the raw audio never
+     * leaves the device; routes to bio {@code POST /voice/enroll-embedding}.
+     *
+     * <p>Fail-closed (same contract as the face {@code /enroll-embedding}): this
+     * endpoint serves ONLY the embedding path (no audio to fall back to), so it is
+     * rejected unless {@link ClientSideVoiceEmbeddingPolicy} is ON for the tenant.
+     * The 256-length validation happens at the DTO (400) before the flag check, so
+     * a malformed payload is rejected regardless of the flag.</p>
+     */
+    @PostMapping(value = "/api/v1/biometric/voice/enroll-embedding/{userId}",
+            consumes = MediaType.APPLICATION_JSON_VALUE)
+    @Operation(summary = "Enroll a client-computed 256-dim voice embedding (privacy: audio stays on device)")
+    @PreAuthorize("(hasAuthority('biometric:enroll') and @rbac.canAccessUser(#userId)) or @userSecurityService.isCurrentUser(#userId)")
+    public ResponseEntity<BiometricVerificationResponse> enrollVoiceEmbedding(
+            @PathVariable UUID userId,
+            @Valid @RequestBody VoiceEnrollEmbeddingRequest request) {
+
+        // Tenant resolution mirrors the face enroll-embedding path: trust the
+        // authenticated principal's tenant, honour an explicit body tenant_id only
+        // as the bio scoping hint.
+        String tenantId = (request.tenantId() != null && !request.tenantId().isBlank())
+                ? request.tenantId()
+                : resolveCurrentTenantId();
+
+        // Fail-closed: rejected unless the voice policy is ON for the tenant.
+        if (!clientSideVoiceEmbeddingPolicy.isEnabledForTenant(tenantId)) {
+            log.warn("Rejected client-embedding voice enroll for user {} (tenant {}): policy OFF", userId, tenantId);
+            throw new UnauthorizedException("Client-side-voice-embedding enrollment is not enabled for this tenant");
+        }
+
+        // Per-user voice-enrollment count cap (same as the audio enroll path).
+        long existingVoiceEnrollments = manageEnrollmentUseCase.getUserEnrollments(userId).stream()
+                .filter(e -> e.authMethodType() == AuthMethodType.VOICE)
+                .count();
+        if (existingVoiceEnrollments >= maxVoiceEnrollmentsPerUser) {
+            log.warn("Voice embedding enrollment rejected for user {} — {} enrollments at/over cap {}",
+                    userId, existingVoiceEnrollments, maxVoiceEnrollmentsPerUser);
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(
+                BiometricVerificationResponse.builder()
+                    .verified(false).confidence(0.0)
+                    .message("Maximum number of voice enrollments reached").build());
+        }
+
+        log.info("Client-embedding voice enrollment request for user: {} (tenant: {})", userId, tenantId);
+
+        Map<String, Object> result = biometricServicePort.enrollVoiceEmbedding(
+                tenantId, userId, request.embedding(), request.optimizeOrDefault());
+        boolean success = Boolean.TRUE.equals(result.get("success"))
+                || "true".equalsIgnoreCase(String.valueOf(result.get("success")));
+
+        if (success) {
+            recordEnrollmentScores(userId, AuthMethodType.VOICE, result);
+        }
+
+        return ResponseEntity.ok(BiometricVerificationResponse.builder()
+            .verified(success)
+            .confidence(success ? 1.0 : 0.0)
+            .message(success ? "Voice enrolled successfully" : String.valueOf(result.get("message")))
+            .build());
+    }
+
     @PostMapping("/api/v1/biometric/voice/verify/{userId}")
     @Operation(summary = "Verify user's voice against enrolled biometric data")
-    @PreAuthorize("hasAuthority('biometric:verify') or @userSecurityService.isCurrentUser(#userId)")
+    @PreAuthorize("(hasAuthority('biometric:verify') and @rbac.canAccessUser(#userId)) or @userSecurityService.isCurrentUser(#userId)")
     public ResponseEntity<BiometricVerificationResponse> verifyVoice(
             @PathVariable UUID userId,
             @RequestBody Map<String, String> request) {
@@ -341,7 +423,7 @@ public class BiometricController {
 
     @DeleteMapping("/api/v1/biometric/face/{userId}")
     @Operation(summary = "Delete user's enrolled face biometric data")
-    @PreAuthorize("hasAuthority('biometric:delete') or @userSecurityService.isCurrentUser(#userId)")
+    @PreAuthorize("(hasAuthority('biometric:delete') and @rbac.canAccessUser(#userId)) or @userSecurityService.isCurrentUser(#userId)")
     public ResponseEntity<BiometricVerificationResponse> deleteFace(@PathVariable UUID userId) {
         log.info("Face deletion request for user: {}", userId);
 
@@ -362,7 +444,7 @@ public class BiometricController {
 
     @DeleteMapping("/api/v1/biometric/voice/{userId}")
     @Operation(summary = "Delete user's enrolled voice biometric data")
-    @PreAuthorize("hasAuthority('biometric:delete') or @userSecurityService.isCurrentUser(#userId)")
+    @PreAuthorize("(hasAuthority('biometric:delete') and @rbac.canAccessUser(#userId)) or @userSecurityService.isCurrentUser(#userId)")
     public ResponseEntity<BiometricVerificationResponse> deleteVoice(@PathVariable UUID userId) {
         log.info("Voice deletion request for user: {}", userId);
 
@@ -396,6 +478,24 @@ public class BiometricController {
         Map<String, Object> result = biometricServicePort.searchFace(
                 image, tenantId, clientEmbedding, clientEmbeddings);
         return ResponseEntity.ok(result);
+    }
+
+    /**
+     * Gap Ü2: true when the authenticated caller is NOT the subject {@code userId}
+     * AND holds {@code biometric:enroll} AND is an administrator (TENANT_ADMIN or
+     * ROOT) AND may manage the subject ({@code canManageUser}: ROOT, or the same
+     * tenant with a higher user type). The permission alone is not enough: the
+     * seeded USER and TENANT_EDITOR roles carry {@code biometric:enroll}, and the
+     * endpoint's {@code @PreAuthorize} has no tenant scope, so the permission by
+     * itself must never open the way past ENFORCE. An unresolvable caller counts
+     * as self-service, so the ENFORCE rule applies (fail toward the stricter path).
+     */
+    private boolean isOperatorEnrollingAnotherUser(UUID userId) {
+        boolean self = rbacService.getCurrentUserId().map(userId::equals).orElse(true);
+        return !self
+                && rbacService.hasPermission("biometric:enroll")
+                && rbacService.isTenantAdmin()
+                && rbacService.canManageUser(userId);
     }
 
     /**

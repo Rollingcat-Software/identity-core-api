@@ -267,10 +267,67 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     }
 
     @Override
+    public Map<String, Object> verifyVoiceEmbedding(String tenantId, UUID userId, List<Double> embedding) {
+        log.info("Calling biometric service to verify voice embedding for user: {} (tenant: {})", userId, tenantId);
+        try {
+            Map<String, Object> response = postJsonObject("/voice/verify-embedding",
+                    embeddingBody(tenantId, userId, embedding));
+            log.info("Voice embedding verification response received for user: {}", userId);
+            return response;
+        } catch (HttpClientErrorException e) {
+            log.warn("Biometric service client error for voice embedding verification: {} {}", e.getStatusCode(), e.getMessage());
+            return errorResponse("Verification rejected: " + e.getResponseBodyAsString());
+        } catch (HttpServerErrorException e) {
+            log.error("Biometric service server error for voice embedding verification: {} {}", e.getStatusCode(), e.getMessage());
+            return errorResponse("Biometric service error, please retry");
+        } catch (ResourceAccessException e) {
+            log.error("Biometric service unreachable for voice embedding verification: {}", e.getMessage());
+            return errorResponse("Voice verification service unavailable");
+        } catch (RestClientException e) {
+            log.error("Biometric service communication error for voice embedding verification: {}", e.getMessage());
+            return errorResponse("Voice verification service error");
+        }
+    }
+
+    @Override
+    public Map<String, Object> enrollVoiceEmbedding(String tenantId, UUID userId, List<Double> embedding, boolean optimize) {
+        log.info("Calling biometric service to enroll voice embedding for user: {} (tenant: {}, optimize: {})",
+                userId, tenantId, optimize);
+        try {
+            // postJsonObject so `embedding` (array) + `optimize` (bool) serialize
+            // as real JSON types the bio VoiceEnrollEmbeddingRequest expects.
+            Map<String, Object> body = embeddingBody(tenantId, userId, embedding);
+            body.put("optimize", optimize);
+            Map<String, Object> response = postJsonObject("/voice/enroll-embedding", body);
+            log.info("Voice embedding enrollment response received for user: {}", userId);
+            return response;
+        } catch (HttpClientErrorException e) {
+            log.warn("Biometric service client error for voice embedding enrollment: {} {}", e.getStatusCode(), e.getMessage());
+            return errorResponse("Enrollment rejected: " + e.getResponseBodyAsString());
+        } catch (HttpServerErrorException e) {
+            log.error("Biometric service server error for voice embedding enrollment: {} {}", e.getStatusCode(), e.getMessage());
+            return errorResponse("Biometric service error, please retry");
+        } catch (ResourceAccessException e) {
+            log.error("Biometric service unreachable for voice embedding enrollment: {}", e.getMessage());
+            return errorResponse("Voice enrollment service unavailable");
+        } catch (RestClientException e) {
+            log.error("Biometric service communication error for voice embedding enrollment: {}", e.getMessage());
+            return errorResponse("Voice enrollment service error");
+        }
+    }
+
+    @Override
     public Map<String, Object> deleteFace(UUID userId) {
         log.info("Calling biometric service to delete face data for user: {}", userId);
         try {
             return deleteResource("/enroll/" + userId);
+        } catch (HttpClientErrorException.NotFound e) {
+            // Nothing enrolled: the goal state (no template) already holds. Flag it
+            // so the deletion outbox worker can treat it as done; success stays
+            // false so the user-facing delete endpoint keeps its semantics.
+            log.info("No face enrollment to delete for user: {}", userId);
+            return Map.of("success", false, "notEnrolled", true,
+                    "message", "No face enrollment found");
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for face deletion: {}", e.getMessage());
             return errorResponse("Face deletion service unavailable");
@@ -285,6 +342,13 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         log.info("Calling biometric service to delete voice data for user: {}", userId);
         try {
             return deleteResource("/voice/" + userId);
+        } catch (HttpClientErrorException.NotFound e) {
+            // Nothing enrolled: the goal state (no template) already holds. Flag it
+            // so the deletion outbox worker can treat it as done; success stays
+            // false so the user-facing delete endpoint keeps its semantics.
+            log.info("No voice enrollment to delete for user: {}", userId);
+            return Map.of("success", false, "notEnrolled", true,
+                    "message", "No voice enrollment found");
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for voice deletion: {}", e.getMessage());
             return errorResponse("Voice deletion service unavailable");
@@ -376,6 +440,73 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         }
         if (clientEmbeddings != null && !clientEmbeddings.isBlank()) {
             bodyBuilder.part("client_embeddings", clientEmbeddings);
+        }
+    }
+
+    @Override
+    public Boolean voiceEnrollmentExists(UUID userId) {
+        if (userId == null) {
+            return Boolean.FALSE;
+        }
+        // bio GET /voice/{userId}/exists → {user_id, exists}. Tri-state:
+        // definitive 200 → TRUE/FALSE; outage (transport / 5xx / malformed) →
+        // null so the caller can fail-OPEN on a bio outage (login triage F2/F7).
+        return enrollmentExistsProbe("/voice/" + userId + "/exists", "voice", userId);
+    }
+
+    @Override
+    public Boolean faceEnrollmentExists(UUID userId, String tenantId) {
+        if (userId == null) {
+            return Boolean.FALSE;
+        }
+        // bio GET /face/{userId}/exists?tenant_id=... → {user_id, exists}.
+        // Same tri-state contract as the voice probe (login triage F9).
+        String path = (tenantId != null && !tenantId.isBlank())
+                ? "/face/" + userId + "/exists?tenant_id="
+                        + java.net.URLEncoder.encode(tenantId, java.nio.charset.StandardCharsets.UTF_8)
+                : "/face/" + userId + "/exists";
+        return enrollmentExistsProbe(path, "face", userId);
+    }
+
+    /**
+     * Shared GET probe for the {@code /voice|/face/{userId}/exists} endpoints.
+     * Returns the {@code exists} boolean from a definitive 200, or {@code null}
+     * (UNKNOWN) on any failure that means the bio service could not give a
+     * definitive answer (unreachable, 5xx, or malformed/missing field) — letting
+     * the caller fail-OPEN on a bio outage rather than lock users out. A 4xx is
+     * treated as UNKNOWN too (the service is up but rejected the probe — a
+     * contract anomaly, not a confirmation of absence), logged loudly.
+     */
+    private Boolean enrollmentExistsProbe(String path, String modality, UUID userId) {
+        try {
+            Map<String, Object> response = restClient.get()
+                    .uri(path)
+                    .retrieve()
+                    .body(MAP_TYPE);
+            if (response == null || !(response.get("exists") instanceof Boolean exists)) {
+                log.warn("Bio {} existence probe for user {} returned no usable 'exists' field — treating as UNKNOWN",
+                        modality, userId);
+                return null;
+            }
+            return exists;
+        } catch (HttpServerErrorException e) {
+            log.warn("Bio {} existence probe 5xx for user {} — failing open (UNKNOWN): {} {}",
+                    modality, userId, e.getStatusCode(), e.getMessage());
+            return null;
+        } catch (ResourceAccessException e) {
+            log.warn("Bio {} existence probe unreachable for user {} — failing open (UNKNOWN): {}",
+                    modality, userId, e.getMessage());
+            return null;
+        } catch (HttpClientErrorException e) {
+            // Service is up but rejected our probe (e.g. 400 on a malformed id).
+            // Not an outage and not a confirmation of absence — UNKNOWN, logged.
+            log.warn("Bio {} existence probe rejected (4xx) for user {} — treating as UNKNOWN: {} {}",
+                    modality, userId, e.getStatusCode(), e.getMessage());
+            return null;
+        } catch (RestClientException e) {
+            log.warn("Bio {} existence probe communication error for user {} — failing open (UNKNOWN): {}",
+                    modality, userId, e.getMessage());
+            return null;
         }
     }
 
@@ -605,6 +736,26 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                                                    List<String> allowedChallengeTypes,
                                                    int count,
                                                    String difficulty) {
+        return postCreatePuzzleSession(tenantId, userId, allowedChallengeTypes, count, difficulty, null);
+    }
+
+    @Override
+    public Map<String, Object> createPuzzleSession(UUID tenantId,
+                                                   UUID userId,
+                                                   List<String> allowedChallengeTypes,
+                                                   int count,
+                                                   String difficulty,
+                                                   boolean requireIdentityBinding) {
+        return postCreatePuzzleSession(tenantId, userId, allowedChallengeTypes, count, difficulty,
+                requireIdentityBinding);
+    }
+
+    private Map<String, Object> postCreatePuzzleSession(UUID tenantId,
+                                                        UUID userId,
+                                                        List<String> allowedChallengeTypes,
+                                                        int count,
+                                                        String difficulty,
+                                                        Boolean requireIdentityBinding) {
         log.info("Calling biometric service to create puzzle session for user: {} (tenant: {}, count: {})",
                 userId, tenantId, count);
         // CV-2 canonical contract: bio POST /api/v1/liveness/puzzle-session
@@ -621,6 +772,10 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         body.put("count", count);
         if (difficulty != null && !difficulty.isBlank()) {
             body.put("difficulty", difficulty);
+        }
+        if (requireIdentityBinding != null) {
+            // v2: lets bio skip retaining face windows when binding is never required.
+            body.put("require_identity_binding", requireIdentityBinding);
         }
         try {
             return postJsonObject("/liveness/puzzle-session", body);
@@ -670,8 +825,27 @@ public class BiometricServiceAdapter implements BiometricServicePort {
 
     @Override
     public Map<String, Object> getPuzzleVerdict(String sessionId, UUID userId, UUID tenantId) {
-        log.info("Calling biometric service for puzzle session verdict: sessionId={}, user: {} (tenant: {})",
-                sessionId, userId, tenantId);
+        return postPuzzleVerdict(sessionId, userId, tenantId, false, null, false);
+    }
+
+    @Override
+    public Map<String, Object> getPuzzleVerdictWithBinding(String sessionId, UUID userId, UUID tenantId,
+                                                           Map<String, Object> bindingFrame) {
+        return postPuzzleVerdict(sessionId, userId, tenantId, true, bindingFrame, false);
+    }
+
+    @Override
+    public Map<String, Object> getPuzzleVerdictWithAttestedBinding(String sessionId, UUID userId, UUID tenantId,
+                                                                   Map<String, Object> bindingFrame) {
+        return postPuzzleVerdict(sessionId, userId, tenantId, true, bindingFrame, true);
+    }
+
+    private Map<String, Object> postPuzzleVerdict(String sessionId, UUID userId, UUID tenantId,
+                                                  boolean requireIdentityBinding,
+                                                  Map<String, Object> bindingFrame,
+                                                  boolean includeTraceDigest) {
+        log.info("Calling biometric service for puzzle session verdict: sessionId={}, user: {} (tenant: {}), binding={}",
+                sessionId, userId, tenantId, requireIdentityBinding);
         // CV-2 canonical contract (the AUTH GATE): bio
         //   POST /api/v1/liveness/puzzle-session/{session_id}/verdict
         //   { user_id, tenant_id }  → { verified: bool }; CONSUMES the session.
@@ -681,6 +855,21 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         Map<String, Object> body = new java.util.LinkedHashMap<>();
         body.put("user_id", java.util.Objects.requireNonNull(userId, "userId").toString());
         body.put("tenant_id", java.util.Objects.requireNonNull(tenantId, "tenantId").toString());
+        if (requireIdentityBinding) {
+            // Puzzle contract v2 binding-frame consistency check: bio checks the
+            // client-declared frame against the session's verified face-challenge
+            // windows (NOT proof the embedding came from the live capture).
+            body.put("require_identity_binding", true);
+            if (bindingFrame != null) {
+                body.put("binding_frame", bindingFrame);
+            }
+        }
+        if (includeTraceDigest) {
+            // Attested puzzle binding: ask bio for the canonical digest of the
+            // traces it scored (only sent when attested binding is required, so
+            // every other verdict body is unchanged).
+            body.put("include_trace_digest", true);
+        }
         try {
             return postJsonObject("/liveness/puzzle-session/" + sessionId + "/verdict", body);
         } catch (HttpClientErrorException e) {

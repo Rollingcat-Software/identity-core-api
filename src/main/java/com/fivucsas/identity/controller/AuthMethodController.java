@@ -36,15 +36,35 @@ public class AuthMethodController {
     }
 
     // --- /api/v1/tenants/{tenantId}/auth-methods endpoints (from TenantAuthMethodController) ---
+    //
+    // hasPermission(#tenantId, 'Tenant', ...) scopes by tenant: RbacPermissionEvaluator
+    // refuses a 'Tenant' target outside the caller's tenant (canAccessTenant, ROOT stays
+    // cross-tenant). The explicit @rbac.canAccessTenant(#tenantId) below repeats that
+    // check on purpose, as defence in depth that does not depend on the evaluator.
+
+    /**
+     * Login-method catalog for one tenant's flow builder: the global catalog
+     * plus PUZZLE when the PUZZLE layer is enabled for this tenant (canary).
+     *
+     * <p>{@code hasPermission(#tenantId, 'Tenant', ...)} already refuses another
+     * tenant's id; the explicit {@code @rbac.canAccessTenant(#tenantId)} is kept as
+     * defence in depth, because without a tenant check any tenant's admin could
+     * probe whether another tenant is on the PUZZLE canary list.
+     */
+    @GetMapping("/api/v1/tenants/{tenantId}/auth-methods/catalog")
+    @PreAuthorize("hasPermission(#tenantId, 'Tenant', 'auth_method:read') and @rbac.canAccessTenant(#tenantId)")
+    public ResponseEntity<List<AuthMethodResponse>> getTenantCatalog(@PathVariable UUID tenantId) {
+        return ResponseEntity.ok(manageAuthMethodUseCase.listCatalogForTenant(tenantId));
+    }
 
     @GetMapping("/api/v1/tenants/{tenantId}/auth-methods")
-    @PreAuthorize("hasPermission(#tenantId, 'Tenant', 'auth_method:read')")
+    @PreAuthorize("hasPermission(#tenantId, 'Tenant', 'auth_method:read') and @rbac.canAccessTenant(#tenantId)")
     public ResponseEntity<List<TenantAuthMethodResponse>> getTenantMethods(@PathVariable UUID tenantId) {
         return ResponseEntity.ok(manageAuthMethodUseCase.listTenantMethods(tenantId));
     }
 
     @PutMapping("/api/v1/tenants/{tenantId}/auth-methods/{authMethodId}")
-    @PreAuthorize("hasPermission(#tenantId, 'Tenant', 'auth_method:configure')")
+    @PreAuthorize("hasPermission(#tenantId, 'Tenant', 'auth_method:configure') and @rbac.canAccessTenant(#tenantId)")
     public ResponseEntity<TenantAuthMethodResponse> configureMethod(
             @PathVariable UUID tenantId,
             @PathVariable UUID authMethodId,
