@@ -50,14 +50,43 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     private final RestClient restClient;
     private final String biometricServiceUrl;
 
+    /** Stable error code returned when the breaker is open or the bulkhead is full. */
+    public static final String ERROR_CODE_SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE";
+
+    private static final String UNAVAILABLE_MESSAGE = "Biometric service temporarily unavailable";
+
+    private final CircuitBreaker circuitBreaker;
+    private final Bulkhead bulkhead;
+
+    public BiometricServiceAdapter(
+            RestClient.Builder restClientBuilder,
+            String biometricServiceUrl,
+            String apiKey,
+            int connectTimeout,
+            int readTimeout) {
+        this(restClientBuilder, biometricServiceUrl, apiKey, connectTimeout, readTimeout,
+                20, 5, 50, 30_000L, 3, 16, 0L);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
     public BiometricServiceAdapter(
             RestClient.Builder restClientBuilder,
             @Value("${biometric.service.url}") String biometricServiceUrl,
             @Value("${biometric.service.api-key:}") String apiKey,
             @Value("${biometric.service.connect-timeout-ms:5000}") int connectTimeout,
-            @Value("${biometric.service.read-timeout-ms:30000}") int readTimeout) {
+            @Value("${biometric.service.read-timeout-ms:8000}") int readTimeout,
+            @Value("${biometric.service.resilience.circuit-breaker.sliding-window-size:20}") int cbSlidingWindowSize,
+            @Value("${biometric.service.resilience.circuit-breaker.minimum-number-of-calls:5}") int cbMinimumNumberOfCalls,
+            @Value("${biometric.service.resilience.circuit-breaker.failure-rate-threshold:50}") int cbFailureRateThreshold,
+            @Value("${biometric.service.resilience.circuit-breaker.wait-duration-in-open-state-ms:30000}") long cbWaitOpenMs,
+            @Value("${biometric.service.resilience.circuit-breaker.permitted-number-of-calls-in-half-open-state:3}") int cbHalfOpenCalls,
+            @Value("${biometric.service.resilience.bulkhead.max-concurrent-calls:16}") int bulkheadMaxConcurrent,
+            @Value("${biometric.service.resilience.bulkhead.max-wait-duration-ms:0}") long bulkheadMaxWaitMs) {
 
         this.biometricServiceUrl = biometricServiceUrl;
+        this.circuitBreaker = new CircuitBreaker(cbSlidingWindowSize, cbMinimumNumberOfCalls,
+                cbFailureRateThreshold, cbWaitOpenMs, cbHalfOpenCalls);
+        this.bulkhead = new Bulkhead(bulkheadMaxConcurrent, bulkheadMaxWaitMs);
 
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
         requestFactory.setConnectTimeout(connectTimeout);
@@ -71,18 +100,19 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             log.info("BiometricServiceAdapter configured with API key authentication");
         }
         this.restClient = builder.build();
-        log.info("BiometricServiceAdapter configured with connectTimeout={}ms, readTimeout={}ms",
-                connectTimeout, readTimeout);
+        log.info("BiometricServiceAdapter configured with connectTimeout={}ms, readTimeout={}ms, "
+                        + "bulkheadMaxConcurrent={}, circuitBreakerMinCalls={}, circuitBreakerWaitOpenMs={}",
+                connectTimeout, readTimeout, bulkheadMaxConcurrent, cbMinimumNumberOfCalls, cbWaitOpenMs);
     }
 
     @Override
     public Map<String, Object> checkHealth() {
         log.debug("Checking biometric service health");
         try {
-            Map<String, Object> response = restClient.get()
+            Map<String, Object> response = execute(() -> restClient.get()
                     .uri("/health")
                     .retrieve()
-                    .body(MAP_TYPE);
+                    .body(MAP_TYPE));
             log.debug("Biometric service health check response: {}", response);
             return response;
         } catch (ResourceAccessException e) {
@@ -479,10 +509,10 @@ public class BiometricServiceAdapter implements BiometricServicePort {
      */
     private Boolean enrollmentExistsProbe(String path, String modality, UUID userId) {
         try {
-            Map<String, Object> response = restClient.get()
+            Map<String, Object> response = execute(() -> restClient.get()
                     .uri(path)
                     .retrieve()
-                    .body(MAP_TYPE);
+                    .body(MAP_TYPE));
             if (response == null || !(response.get("exists") instanceof Boolean exists)) {
                 log.warn("Bio {} existence probe for user {} returned no usable 'exists' field — treating as UNKNOWN",
                         modality, userId);
@@ -540,13 +570,13 @@ public class BiometricServiceAdapter implements BiometricServicePort {
      */
     Set<String> exportEnrolledUserIds(String tenantId) {
         String tenant = (tenantId != null && !tenantId.isBlank()) ? tenantId : "default";
-        Map<String, Object> response = restClient.get()
+        Map<String, Object> response = execute(() -> restClient.get()
                 .uri(uriBuilder -> uriBuilder.path("/embeddings/export")
                         .queryParam("tenant_id", tenant)
                         .queryParam("include_metadata", false)
                         .build())
                 .retrieve()
-                .body(MAP_TYPE);
+                .body(MAP_TYPE));
         Set<String> userIds = new HashSet<>();
         if (response == null) {
             return userIds;
@@ -642,12 +672,12 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             if (difficulty != null) requestBody.put("difficulty", difficulty);
             else requestBody.put("difficulty", "standard");
 
-            return restClient.post()
+            return execute(() -> restClient.post()
                     .uri("/liveness/generate-puzzle")
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(requestBody)
                     .retrieve()
-                    .body(MAP_TYPE);
+                    .body(MAP_TYPE));
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for liveness puzzle: {}", e.getMessage());
             return errorResponse("Liveness puzzle service unavailable");
@@ -675,12 +705,12 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             requestBody.put("results", java.util.Collections.emptyList());
             requestBody.put("spot_frames", spotFrames);
 
-            return restClient.post()
+            return execute(() -> restClient.post()
                     .uri("/liveness/verify")
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(requestBody)
                     .retrieve()
-                    .body(MAP_TYPE);
+                    .body(MAP_TYPE));
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for liveness verification: {}", e.getMessage());
             return errorResponse("Liveness verification service unavailable");
@@ -698,12 +728,12 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         Object action = request != null ? request.get("action") : null;
         log.debug("Calling biometric service to verify puzzle challenge: action={}", action);
         try {
-            return restClient.post()
+            return execute(() -> restClient.post()
                     .uri("/liveness/verify-challenge")
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(request)
                     .retrieve()
-                    .body(MAP_TYPE);
+                    .body(MAP_TYPE));
         } catch (HttpClientErrorException.NotFound e) {
             // Bio route missing — an older biometric-processor image without the
             // /liveness/verify-challenge endpoint. Treat as unavailable (NOT a
@@ -900,28 +930,28 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     }
 
     private Map<String, Object> deleteResource(String path) {
-        return restClient.delete()
+        return execute(() -> restClient.delete()
                 .uri(path)
                 .retrieve()
-                .body(MAP_TYPE);
+                .body(MAP_TYPE));
     }
 
     private Map<String, Object> postMultipart(String path, MultiValueMap<String, org.springframework.http.HttpEntity<?>> parts) {
-        return restClient.post()
+        return execute(() -> restClient.post()
                 .uri(path)
                 .contentType(MediaType.MULTIPART_FORM_DATA)
                 .body(parts)
                 .retrieve()
-                .body(MAP_TYPE);
+                .body(MAP_TYPE));
     }
 
     private Map<String, Object> postJson(String path, Map<String, String> body) {
-        return restClient.post()
+        return execute(() -> restClient.post()
                 .uri(path)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(body)
                 .retrieve()
-                .body(MAP_TYPE);
+                .body(MAP_TYPE));
     }
 
     /**
@@ -929,15 +959,188 @@ public class BiometricServiceAdapter implements BiometricServicePort {
      * NFC passive-auth request mixes the SOD with a variable set of DG fields).
      */
     private Map<String, Object> postJsonObject(String path, Map<String, Object> body) {
-        return restClient.post()
+        return execute(() -> restClient.post()
                 .uri(path)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(body)
                 .retrieve()
-                .body(MAP_TYPE);
+                .body(MAP_TYPE));
+    }
+
+    /**
+     * Runs one outbound biometric-processor call through the bulkhead and the
+     * circuit breaker. A 4xx means the processor answered (healthy) and is not
+     * counted as a failure; timeouts, transport errors and 5xx open the breaker.
+     * The open-breaker / full-bulkhead answer is a stable error map so callers
+     * fail closed without waiting for a dead processor.
+     */
+    private Map<String, Object> execute(java.util.function.Supplier<Map<String, Object>> call) {
+        if (!circuitBreaker.tryAcquirePermission()) {
+            log.warn("Biometric service circuit breaker is OPEN — refusing call");
+            return unavailableResponse();
+        }
+        if (!bulkhead.tryAcquire()) {
+            circuitBreaker.onIgnored();
+            log.warn("Biometric service bulkhead is full — refusing call");
+            return unavailableResponse();
+        }
+        try {
+            Map<String, Object> result = call.get();
+            circuitBreaker.onSuccess();
+            return result;
+        } catch (HttpClientErrorException e) {
+            circuitBreaker.onSuccess();
+            throw e;
+        } catch (RuntimeException e) {
+            circuitBreaker.onFailure();
+            throw e;
+        } finally {
+            bulkhead.release();
+        }
+    }
+
+    private Map<String, Object> unavailableResponse() {
+        return Map.of(
+                "success", false,
+                "error_code", ERROR_CODE_SERVICE_UNAVAILABLE,
+                "message", UNAVAILABLE_MESSAGE);
     }
 
     private Map<String, Object> errorResponse(String message) {
         return Map.of("success", false, "message", message);
+    }
+
+    /** Count-based sliding-window circuit breaker (CLOSED -> OPEN -> HALF_OPEN -> CLOSED). */
+    static final class CircuitBreaker {
+        enum State { CLOSED, OPEN, HALF_OPEN }
+
+        private final boolean[] window;
+        private final int minimumCalls;
+        private final int failureRateThreshold;
+        private final long waitOpenNanos;
+        private final int halfOpenCalls;
+
+        private State state = State.CLOSED;
+        private int cursor;
+        private int callsInWindow;
+        private int failuresInWindow;
+        private long openedAtNanos;
+        private int halfOpenSuccesses;
+
+        CircuitBreaker(int windowSize, int minimumCalls, int failureRateThreshold,
+                       long waitOpenMs, int halfOpenCalls) {
+            this.window = new boolean[Math.max(1, windowSize)];
+            this.minimumCalls = Math.max(1, minimumCalls);
+            this.failureRateThreshold = failureRateThreshold;
+            this.waitOpenNanos = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(0, waitOpenMs));
+            this.halfOpenCalls = Math.max(1, halfOpenCalls);
+        }
+
+        synchronized boolean tryAcquirePermission() {
+            if (state == State.OPEN) {
+                if (System.nanoTime() - openedAtNanos >= waitOpenNanos) {
+                    state = State.HALF_OPEN;
+                    halfOpenSuccesses = 0;
+                    return true;
+                }
+                return false;
+            }
+            return true;
+        }
+
+        synchronized void onIgnored() {
+            // Bulkhead rejection is not a processor failure; do not record it.
+        }
+
+        synchronized void onSuccess() {
+            if (state == State.HALF_OPEN) {
+                if (++halfOpenSuccesses >= halfOpenCalls) {
+                    close();
+                }
+                return;
+            }
+            if (state == State.CLOSED) {
+                record(false);
+            }
+        }
+
+        synchronized void onFailure() {
+            if (state == State.HALF_OPEN) {
+                open();
+                return;
+            }
+            if (state == State.CLOSED) {
+                record(true);
+                if (callsInWindow >= minimumCalls
+                        && failuresInWindow * 100 >= callsInWindow * failureRateThreshold) {
+                    open();
+                }
+            }
+        }
+
+        private void record(boolean failure) {
+            if (callsInWindow < window.length) {
+                callsInWindow++;
+            }
+            if (window[cursor]) {
+                failuresInWindow--;
+            }
+            window[cursor] = failure;
+            if (failure) {
+                failuresInWindow++;
+            }
+            cursor = (cursor + 1) % window.length;
+        }
+
+        private void open() {
+            state = State.OPEN;
+            openedAtNanos = System.nanoTime();
+            java.util.Arrays.fill(window, false);
+            cursor = 0;
+            callsInWindow = 0;
+            failuresInWindow = 0;
+            log.warn("Biometric service circuit breaker opened");
+        }
+
+        private void close() {
+            state = State.CLOSED;
+            java.util.Arrays.fill(window, false);
+            cursor = 0;
+            callsInWindow = 0;
+            failuresInWindow = 0;
+            halfOpenSuccesses = 0;
+            log.info("Biometric service circuit breaker closed");
+        }
+
+        synchronized State state() {
+            return state;
+        }
+    }
+
+    /** Bounded concurrent outbound calls to the biometric processor. */
+    static final class Bulkhead {
+        private final java.util.concurrent.Semaphore permits;
+        private final long maxWaitMs;
+
+        Bulkhead(int maxConcurrentCalls, long maxWaitMs) {
+            this.permits = new java.util.concurrent.Semaphore(Math.max(1, maxConcurrentCalls), true);
+            this.maxWaitMs = Math.max(0, maxWaitMs);
+        }
+
+        boolean tryAcquire() {
+            try {
+                if (maxWaitMs <= 0) {
+                    return permits.tryAcquire();
+                }
+                return permits.tryAcquire(maxWaitMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+
+        void release() {
+            permits.release();
+        }
     }
 }

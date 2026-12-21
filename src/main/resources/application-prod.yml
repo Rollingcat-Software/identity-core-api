@@ -272,7 +272,19 @@ biometric:
   service:
     url: ${BIOMETRIC_SERVICE_URL:http://biometric-processor:8001}
     timeout: ${BIOMETRIC_SERVICE_TIMEOUT:30000}
+    connect-timeout-ms: ${BIOMETRIC_SERVICE_CONNECT_TIMEOUT_MS:5000}
+    read-timeout-ms: ${BIOMETRIC_SERVICE_READ_TIMEOUT_MS:8000}
     api-key: ${BIOMETRIC_SERVICE_API_KEY:}
+    resilience:
+      circuit-breaker:
+        sliding-window-size: ${BIOMETRIC_SERVICE_CB_WINDOW_SIZE:20}
+        minimum-number-of-calls: ${BIOMETRIC_SERVICE_CB_MIN_CALLS:5}
+        failure-rate-threshold: ${BIOMETRIC_SERVICE_CB_FAILURE_RATE:50}
+        wait-duration-in-open-state-ms: ${BIOMETRIC_SERVICE_CB_WAIT_OPEN_MS:30000}
+        permitted-number-of-calls-in-half-open-state: ${BIOMETRIC_SERVICE_CB_HALF_OPEN_CALLS:3}
+      bulkhead:
+        max-concurrent-calls: ${BIOMETRIC_SERVICE_BULKHEAD_MAX_CONCURRENT:16}
+        max-wait-duration-ms: ${BIOMETRIC_SERVICE_BULKHEAD_MAX_WAIT_MS:0}
 
 # Logging (Production)
 # Only log warnings and errors, no sensitive data
