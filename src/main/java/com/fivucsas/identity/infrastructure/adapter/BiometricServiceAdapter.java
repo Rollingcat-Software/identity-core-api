@@ -32,11 +32,11 @@ import java.util.UUID;
  * <p>Typing note: every response is deserialised through
  * {@link #MAP_TYPE} (a {@link ParameterizedTypeReference}). RestClient
  * preserves the parameterised return type, so no unchecked cast is performed
- * inside this class â€” the {@code @SuppressWarnings("unchecked")} annotations
+ * inside this class — the {@code @SuppressWarnings("unchecked")} annotations
  * that previously sat on each {@code Map<String, Object>}-returning method
  * were therefore noise and were removed in the P1-Q6 quality batch
  * (review 2026-05-01). A future change that introduces typed Jackson DTOs
- * per Python endpoint (BiometricEnrollResponse, BiometricVerifyResponse, â€¦)
+ * per Python endpoint (BiometricEnrollResponse, BiometricVerifyResponse, …)
  * would let callers stop reasoning about loose maps; that work is tracked
  * separately and is out of scope here.</p>
  */
@@ -261,7 +261,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     private static Map<String, Object> embeddingBody(String tenantId, UUID userId, List<Double> embedding) {
         Map<String, Object> body = new java.util.LinkedHashMap<>();
         // userId is always non-null at the call sites (user.getId() /
-        // UUID.fromString of a resolved user) â€” fail loud rather than POST a
+        // UUID.fromString of a resolved user) — fail loud rather than POST a
         // {"user_id": null} the bio side would 422 on.
         body.put("user_id", java.util.Objects.requireNonNull(userId, "userId").toString());
         body.put("embedding", embedding);
@@ -492,8 +492,8 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         if (userId == null) {
             return Boolean.FALSE;
         }
-        // bio GET /voice/{userId}/exists â†’ {user_id, exists}. Tri-state:
-        // definitive 200 â†’ TRUE/FALSE; outage (transport / 5xx / malformed) â†’
+        // bio GET /voice/{userId}/exists → {user_id, exists}. Tri-state:
+        // definitive 200 → TRUE/FALSE; outage (transport / 5xx / malformed) →
         // null so the caller can fail-OPEN on a bio outage (login triage F2/F7).
         return enrollmentExistsProbe("/voice/" + userId + "/exists", "voice", userId);
     }
@@ -503,7 +503,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         if (userId == null) {
             return Boolean.FALSE;
         }
-        // bio GET /face/{userId}/exists?tenant_id=... â†’ {user_id, exists}.
+        // bio GET /face/{userId}/exists?tenant_id=... → {user_id, exists}.
         // Same tri-state contract as the voice probe (login triage F9).
         String path = (tenantId != null && !tenantId.isBlank())
                 ? "/face/" + userId + "/exists?tenant_id="
@@ -516,9 +516,9 @@ public class BiometricServiceAdapter implements BiometricServicePort {
      * Shared GET probe for the {@code /voice|/face/{userId}/exists} endpoints.
      * Returns the {@code exists} boolean from a definitive 200, or {@code null}
      * (UNKNOWN) on any failure that means the bio service could not give a
-     * definitive answer (unreachable, 5xx, or malformed/missing field) â€” letting
+     * definitive answer (unreachable, 5xx, or malformed/missing field) — letting
      * the caller fail-OPEN on a bio outage rather than lock users out. A 4xx is
-     * treated as UNKNOWN too (the service is up but rejected the probe â€” a
+     * treated as UNKNOWN too (the service is up but rejected the probe — a
      * contract anomaly, not a confirmation of absence), logged loudly.
      */
     private Boolean enrollmentExistsProbe(String path, String modality, UUID userId) {
@@ -528,27 +528,27 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                     .retrieve()
                     .body(MAP_TYPE));
             if (response == null || !(response.get("exists") instanceof Boolean exists)) {
-                log.warn("Bio {} existence probe for user {} returned no usable 'exists' field â€” treating as UNKNOWN",
+                log.warn("Bio {} existence probe for user {} returned no usable 'exists' field — treating as UNKNOWN",
                         modality, userId);
                 return null;
             }
             return exists;
         } catch (HttpServerErrorException e) {
-            log.warn("Bio {} existence probe 5xx for user {} â€” failing open (UNKNOWN): {} {}",
+            log.warn("Bio {} existence probe 5xx for user {} — failing open (UNKNOWN): {} {}",
                     modality, userId, e.getStatusCode(), e.getMessage());
             return null;
         } catch (ResourceAccessException e) {
-            log.warn("Bio {} existence probe unreachable for user {} â€” failing open (UNKNOWN): {}",
+            log.warn("Bio {} existence probe unreachable for user {} — failing open (UNKNOWN): {}",
                     modality, userId, e.getMessage());
             return null;
         } catch (HttpClientErrorException e) {
             // Service is up but rejected our probe (e.g. 400 on a malformed id).
-            // Not an outage and not a confirmation of absence â€” UNKNOWN, logged.
-            log.warn("Bio {} existence probe rejected (4xx) for user {} â€” treating as UNKNOWN: {} {}",
+            // Not an outage and not a confirmation of absence — UNKNOWN, logged.
+            log.warn("Bio {} existence probe rejected (4xx) for user {} — treating as UNKNOWN: {} {}",
                     modality, userId, e.getStatusCode(), e.getMessage());
             return null;
         } catch (RestClientException e) {
-            log.warn("Bio {} existence probe communication error for user {} â€” failing open (UNKNOWN): {}",
+            log.warn("Bio {} existence probe communication error for user {} — failing open (UNKNOWN): {}",
                     modality, userId, e.getMessage());
             return null;
         }
@@ -569,7 +569,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             Set<String> enrolled = exportEnrolledUserIds(tenantId);
             return enrolled.contains(userId.toString());
         } catch (Exception e) {
-            log.warn("hasEnrollment check failed for user {} (tenant {}) â€” failing closed: {}",
+            log.warn("hasEnrollment check failed for user {} (tenant {}) — failing closed: {}",
                     userId, tenantId, e.getMessage());
             return false;
         }
@@ -635,7 +635,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         //   { "sod_b64": "<b64 EF.SOD DER>",
         //     "data_groups": { "1": "<b64>", "2": "<b64>", ... } }
         // DG keys are the stringified DG NUMBER ("1".."16"). Callers may pass
-        // either "1" or "dg1" â€” both normalize to the bare number here.
+        // either "1" or "dg1" — both normalize to the bare number here.
         java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
         body.put("sod_b64", sodBase64);
         java.util.Map<String, String> dataGroups = new java.util.LinkedHashMap<>();
@@ -651,9 +651,9 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         // Bio requires >= 1 DG (an empty data_groups is a hard 400 there, and a
         // SOD with no DG to hash can't establish integrity anyway). Short-circuit
         // to a clean fail-closed verdict instead of a doomed 400 round-trip; the
-        // verdict interpreter maps reason_code=MISSING_DG â†’ not authentic.
+        // verdict interpreter maps reason_code=MISSING_DG → not authentic.
         if (dataGroups.isEmpty()) {
-            log.warn("NFC chip-authenticity called with no data groups â€” failing closed (MISSING_DG)");
+            log.warn("NFC chip-authenticity called with no data groups — failing closed (MISSING_DG)");
             return Map.of(
                     "is_authentic", false,
                     "reason", "At least one Data Group (e.g. DG1) is required for passive authentication",
@@ -749,11 +749,11 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                     .retrieve()
                     .body(MAP_TYPE));
         } catch (HttpClientErrorException.NotFound e) {
-            // Bio route missing â€” an older biometric-processor image without the
+            // Bio route missing — an older biometric-processor image without the
             // /liveness/verify-challenge endpoint. Treat as unavailable (NOT a
             // malformed request) and soft-pass so the training UI keeps working
             // during a rollout where api ships ahead of bio.
-            log.warn("Bio /liveness/verify-challenge returned 404 (route not deployed) â€” soft-passing");
+            log.warn("Bio /liveness/verify-challenge returned 404 (route not deployed) — soft-passing");
             return puzzleVerdict(true, action, "VALIDATION_UNAVAILABLE", "");
         } catch (HttpClientErrorException e) {
             // Bio rejected the payload as malformed (other 4xx, e.g. pydantic 422).
@@ -765,10 +765,10 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                     "Challenge submission was rejected as malformed.");
         } catch (RestClientException e) {
             // Bio unreachable (ResourceAccessException) or 5xx (HttpServerErrorException)
-            // â€” both subclasses of RestClientException. This is a lightweight training
+            // — both subclasses of RestClientException. This is a lightweight training
             // surface, NOT a security gate (the real liveness gate is enrollment/verify),
             // so we soft-pass on infrastructure failure rather than block the user.
-            log.error("Biometric service unavailable for puzzle challenge â€” soft-passing: {}",
+            log.error("Biometric service unavailable for puzzle challenge — soft-passing: {}",
                     e.getMessage());
             return puzzleVerdict(true, action, "VALIDATION_UNAVAILABLE", "");
         }
@@ -805,8 +805,8 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         // CV-2 canonical contract: bio POST /api/v1/liveness/puzzle-session
         //   { tenant_id, user_id, allowed_challenge_types:[...], count, difficulty? }
         // The path is relative to the configured base URL, which already carries
-        // the /api/v1 prefix at runtime (mirrors verifyPuzzleChallenge â†’ /liveness/...).
-        // user_id + tenant_id are SERVER-stamped by the MFA-flow proxy â€” fail loud
+        // the /api/v1 prefix at runtime (mirrors verifyPuzzleChallenge → /liveness/...).
+        // user_id + tenant_id are SERVER-stamped by the MFA-flow proxy — fail loud
         // rather than POST a null owner the bio side would 422 on / leave unbound.
         Map<String, Object> body = new java.util.LinkedHashMap<>();
         body.put("tenant_id", java.util.Objects.requireNonNull(tenantId, "tenantId").toString());
@@ -824,7 +824,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         try {
             return postJsonObject("/liveness/puzzle-session", body);
         } catch (HttpClientErrorException e) {
-            // Bio rejected the request (empty allowed types / bad count â†’ 400/422).
+            // Bio rejected the request (empty allowed types / bad count → 400/422).
             // Fail-closed: no session_id, so the proxy returns a failure.
             log.warn("Puzzle session create rejected by biometric service: {} {}",
                     e.getStatusCode(), e.getMessage());
@@ -853,7 +853,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                     "/liveness/puzzle-session/" + sessionId + "/challenge",
                     body != null ? body : Map.of());
         } catch (HttpClientErrorException e) {
-            // 404 (unknown/expired/consumed) or other 4xx (malformed) â€” fail-closed:
+            // 404 (unknown/expired/consumed) or other 4xx (malformed) — fail-closed:
             // never synthesize a verified verdict for a rejected submission.
             log.warn("Puzzle challenge submit rejected by biometric service: {} {}",
                     e.getStatusCode(), e.getMessage());
@@ -892,9 +892,9 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                 sessionId, userId, tenantId, requireIdentityBinding);
         // CV-2 canonical contract (the AUTH GATE): bio
         //   POST /api/v1/liveness/puzzle-session/{session_id}/verdict
-        //   { user_id, tenant_id }  â†’ { verified: bool }; CONSUMES the session.
+        //   { user_id, tenant_id }  → { verified: bool }; CONSUMES the session.
         // user_id + tenant_id are SERVER-stamped (resolved from the MFA session by
-        // the PuzzleVerifyMfaStepHandler) â€” never client-supplied. Fail loud on a
+        // the PuzzleVerifyMfaStepHandler) — never client-supplied. Fail loud on a
         // null owner rather than POST an unbound verdict request.
         Map<String, Object> body = new java.util.LinkedHashMap<>();
         body.put("user_id", java.util.Objects.requireNonNull(userId, "userId").toString());
@@ -917,7 +917,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         try {
             return postJsonObject("/liveness/puzzle-session/" + sessionId + "/verdict", body);
         } catch (HttpClientErrorException e) {
-            // 404 = unknown/expired session (also single-use already-consumed) â€”
+            // 404 = unknown/expired session (also single-use already-consumed) —
             // fail-closed: the handler treats the absence of verified:true as a fail.
             log.warn("Puzzle session verdict rejected by biometric service: {} {}",
                     e.getStatusCode(), e.getMessage());
@@ -1008,12 +1008,12 @@ public class BiometricServiceAdapter implements BiometricServicePort {
      */
     private Map<String, Object> execute(java.util.function.Supplier<Map<String, Object>> call) {
         if (!circuitBreaker.tryAcquirePermission()) {
-            log.warn("Biometric service circuit breaker is OPEN â€” refusing call");
+            log.warn("Biometric service circuit breaker is OPEN — refusing call");
             return unavailableResponse();
         }
         if (!bulkhead.tryAcquire()) {
             circuitBreaker.onIgnored();
-            log.warn("Biometric service bulkhead is full â€” refusing call");
+            log.warn("Biometric service bulkhead is full — refusing call");
             return unavailableResponse();
         }
         try {
@@ -1058,6 +1058,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         private int failuresInWindow;
         private long openedAtNanos;
         private int halfOpenSuccesses;
+        private int halfOpenPermitted;
 
         CircuitBreaker(int windowSize, int minimumCalls, int failureRateThreshold,
                        long waitOpenMs, int halfOpenCalls) {
@@ -1073,15 +1074,29 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                 if (System.nanoTime() - openedAtNanos >= waitOpenNanos) {
                     state = State.HALF_OPEN;
                     halfOpenSuccesses = 0;
-                    return true;
+                    halfOpenPermitted = 0;
+                } else {
+                    return false;
                 }
-                return false;
+            }
+            if (state == State.HALF_OPEN) {
+                // permitted-number-of-calls-in-half-open-state: cap the probes
+                // admitted while the breaker is testing recovery.
+                if (halfOpenPermitted >= halfOpenCalls) {
+                    return false;
+                }
+                halfOpenPermitted++;
+                return true;
             }
             return true;
         }
 
         synchronized void onIgnored() {
-            // Bulkhead rejection is not a processor failure; do not record it.
+            // Bulkhead rejection is not a processor failure; do not record it,
+            // but return any half-open probe permit so it is not leaked.
+            if (state == State.HALF_OPEN && halfOpenPermitted > 0) {
+                halfOpenPermitted--;
+            }
         }
 
         synchronized void onSuccess() {
@@ -1131,6 +1146,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             cursor = 0;
             callsInWindow = 0;
             failuresInWindow = 0;
+            halfOpenPermitted = 0;
             log.warn("Biometric service circuit breaker opened");
         }
 
@@ -1141,6 +1157,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             callsInWindow = 0;
             failuresInWindow = 0;
             halfOpenSuccesses = 0;
+            halfOpenPermitted = 0;
             log.info("Biometric service circuit breaker closed");
         }
 

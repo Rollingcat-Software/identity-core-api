@@ -12,9 +12,15 @@ import org.springframework.web.client.RestClient;
 
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -110,6 +116,79 @@ class BiometricServiceAdapterResilienceTest {
         assertThat(adapter.verifyEmbedding("tenant", USER_ID, java.util.List.of(0.1)))
                 .containsEntry("verified", true);
         mock.verify();
+    }
+
+    @Test
+    @DisplayName("half-open permits only the configured number of probes under concurrent calls")
+    void halfOpen_limitsProbesUnderConcurrentCalls() throws Exception {
+        AtomicInteger mode = new AtomicInteger(1); // 1 = fail (OPEN), 0 = healthy probes
+        AtomicInteger probeRequests = new AtomicInteger();
+        CountDownLatch probesEntered = new CountDownLatch(2);
+        CountDownLatch releaseProbes = new CountDownLatch(1);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/verify-embedding", exchange -> {
+            if (mode.get() == 1) {
+                exchange.sendResponseHeaders(502, 0);
+                exchange.close();
+                return;
+            }
+            probeRequests.incrementAndGet();
+            probesEntered.countDown();
+            try {
+                releaseProbes.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            byte[] body = "{\"verified\":true}".getBytes();
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.setExecutor(Executors.newCachedThreadPool());
+        server.start();
+        ExecutorService callers = Executors.newFixedThreadPool(6);
+        try {
+            BiometricServiceAdapter adapter = new BiometricServiceAdapter(
+                    RestClient.builder(), "http://127.0.0.1:" + server.getAddress().getPort(),
+                    "", 500, 8000, 30_000,
+                    10, 2, 50, 50, 2, 16, 0);
+
+            // Two 5xx answers open the breaker (minimumCalls=2, threshold=50%).
+            adapter.verifyEmbedding("tenant", USER_ID, List.of(0.1));
+            adapter.verifyEmbedding("tenant", USER_ID, List.of(0.1));
+            assertThat(adapter.verifyEmbedding("tenant", USER_ID, List.of(0.1)).get("error_code"))
+                    .isEqualTo(BiometricServiceAdapter.ERROR_CODE_SERVICE_UNAVAILABLE);
+            mode.set(0);
+            Thread.sleep(80);
+
+            List<Future<Map<String, Object>>> futures = new ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                futures.add(callers.submit(() ->
+                        adapter.verifyEmbedding("tenant", USER_ID, List.of(0.1))));
+            }
+            assertThat(probesEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            // Let the remaining callers hit the breaker while the two probes are in flight.
+            Thread.sleep(200);
+            releaseProbes.countDown();
+
+            int accepted = 0;
+            int refused = 0;
+            for (Future<Map<String, Object>> f : futures) {
+                Map<String, Object> r = f.get(5, TimeUnit.SECONDS);
+                if (BiometricServiceAdapter.ERROR_CODE_SERVICE_UNAVAILABLE.equals(r.get("error_code"))) {
+                    refused++;
+                } else if (Boolean.TRUE.equals(r.get("verified"))) {
+                    accepted++;
+                }
+            }
+            assertThat(probeRequests.get()).isEqualTo(2);
+            assertThat(accepted).isEqualTo(2);
+            assertThat(refused).isEqualTo(4);
+        } finally {
+            callers.shutdownNow();
+            server.stop(0);
+        }
     }
 
     @Test
