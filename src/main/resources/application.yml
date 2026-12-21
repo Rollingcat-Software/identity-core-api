@@ -387,6 +387,9 @@ fivucsas:
 biometric:
   service:
     url: ${BIOMETRIC_SERVICE_URL:http://localhost:8001/api/v1}
+    # Connect+read timeout for the /actuator/health biometric probe (2000 ms default,
+    # not routed through the breaker) so a stalled processor cannot block health.
+    health-timeout-ms: ${BIOMETRIC_SERVICE_HEALTH_TIMEOUT_MS:2000}
     connect-timeout-ms: ${BIOMETRIC_SERVICE_CONNECT_TIMEOUT_MS:5000}
     interactive-read-timeout-ms: ${BIOMETRIC_SERVICE_INTERACTIVE_READ_TIMEOUT_MS:8000}
     long-running-read-timeout-ms: ${BIOMETRIC_SERVICE_LONG_RUNNING_READ_TIMEOUT_MS:30000}
