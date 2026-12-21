@@ -387,8 +387,23 @@ fivucsas:
 biometric:
   service:
     url: ${BIOMETRIC_SERVICE_URL:http://localhost:8001/api/v1}
-    timeout: ${BIOMETRIC_SERVICE_TIMEOUT:30000}
+    # Connect+read timeout for the /actuator/health biometric probe (2000 ms default,
+    # not routed through the breaker) so a stalled processor cannot block health.
+    health-timeout-ms: ${BIOMETRIC_SERVICE_HEALTH_TIMEOUT_MS:2000}
+    connect-timeout-ms: ${BIOMETRIC_SERVICE_CONNECT_TIMEOUT_MS:5000}
+    interactive-read-timeout-ms: ${BIOMETRIC_SERVICE_INTERACTIVE_READ_TIMEOUT_MS:8000}
+    long-running-read-timeout-ms: ${BIOMETRIC_SERVICE_LONG_RUNNING_READ_TIMEOUT_MS:30000}
     api-key: ${BIOMETRIC_SERVICE_API_KEY:}
+    resilience:
+      circuit-breaker:
+        sliding-window-size: ${BIOMETRIC_SERVICE_CB_WINDOW_SIZE:20}
+        minimum-number-of-calls: ${BIOMETRIC_SERVICE_CB_MIN_CALLS:5}
+        failure-rate-threshold: ${BIOMETRIC_SERVICE_CB_FAILURE_RATE:50}
+        wait-duration-in-open-state-ms: ${BIOMETRIC_SERVICE_CB_WAIT_OPEN_MS:30000}
+        permitted-number-of-calls-in-half-open-state: ${BIOMETRIC_SERVICE_CB_HALF_OPEN_CALLS:3}
+      bulkhead:
+        max-concurrent-calls: ${BIOMETRIC_SERVICE_BULKHEAD_MAX_CONCURRENT:16}
+        max-wait-duration-ms: ${BIOMETRIC_SERVICE_BULKHEAD_MAX_WAIT_MS:0}
 
 # Springdoc OpenAPI
 springdoc:
