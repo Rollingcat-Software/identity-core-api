@@ -246,7 +246,14 @@ class LoginConnectionPoolIT {
         });
         for (String email : emails) {
             User user = userRepository.findByEmail(email).orElseThrow();
-            assertThat(user.getFailedLoginAttempts()).as("strikes of " + email).isEqualTo(1);
+            // V90: the legacy users.failed_login_attempts column is no longer derived
+            // from factor failures (origin/main never increments it anywhere; the
+            // guard only honours an administrative lock there). Failed MFA factors
+            // are counted per (user, method) in login_factor_attempts.
+            assertThat(jdbcTemplate.queryForObject(
+                    "select failed_attempts from login_factor_attempts "
+                            + "where user_id = ? and auth_method = 'FACE'",
+                    Integer.class, user.getId())).as("FACE strikes of " + email).isEqualTo(1);
             assertThat(jdbcTemplate.queryForObject(
                     "select count(*) from audit_logs where action = 'MFA_STEP_FAILED' and user_id = ?",
                     Integer.class, user.getId())).as("MFA_STEP_FAILED rows of " + email).isEqualTo(1);
@@ -309,7 +316,11 @@ class LoginConnectionPoolIT {
         String clientId = tenantBoundClient(tenant("PoolOther"));
         List<String> emails = users(home, "mismatch", CONCURRENT_LOGINS);
 
+        // The LOGIN bucket allows 10 per window; reset between the two phases so
+        // each phase (6 requests) is measured on its own, never raising the limit.
+        rateLimitService.resetRateLimit(LOOPBACK_IP, RateLimitService.RateLimitType.LOGIN);
         List<HttpResponse<String>> preflights = concurrently(emails, email -> preflight(email, clientId));
+        rateLimitService.resetRateLimit(LOOPBACK_IP, RateLimitService.RateLimitType.LOGIN);
         List<HttpResponse<String>> begins = concurrently(emails, email -> begin(email, clientId));
 
         assertThat(preflights).allSatisfy(response ->
@@ -327,6 +338,10 @@ class LoginConnectionPoolIT {
     @DisplayName("verifyMfaStep_WhenTwentyParallelWrongTriesOnOneSession_ShouldCapProviderCallsAtTheLimitAndLock")
     void verifyMfaStep_WhenTwentyParallelWrongTriesOnOneSession_ShouldCapProviderCallsAtTheLimitAndLock()
             throws Exception {
+        // Isolate this test's buckets: it fires 20 MFA-step requests on the shared
+        // loopback address; never leave a full bucket behind for the next test.
+        rateLimitService.resetRateLimit(LOOPBACK_IP, RateLimitService.RateLimitType.LOGIN);
+        rateLimitService.resetRateLimit(LOOPBACK_IP, RateLimitService.RateLimitType.MFA_STEP);
         AtomicInteger providerCalls = new AtomicInteger();
         when(biometricServicePort.faceEnrollmentExists(any(), anyString())).thenReturn(Boolean.TRUE);
         when(biometricServicePort.verifyEmbedding(anyString(), any(), anyList())).thenAnswer(invocation -> {
@@ -362,6 +377,8 @@ class LoginConnectionPoolIT {
         HttpResponse<String> afterLock = faceStep(sessionToken);
         assertThat(afterLock.statusCode()).as(afterLock.body()).isEqualTo(423);
         assertThat(providerCalls.get()).isLessThanOrEqualTo(5);
+        rateLimitService.resetRateLimit(LOOPBACK_IP, RateLimitService.RateLimitType.MFA_STEP);
+        rateLimitService.resetRateLimit(LOOPBACK_IP, RateLimitService.RateLimitType.LOGIN);
     }
 
     @FunctionalInterface
