@@ -1110,6 +1110,27 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(error);
     }
 
+    /**
+     * Y1 — the auth-flow lookup failed after the password check (DB error).
+     * Fail closed with a retryable 503 instead of letting a two-step MFA
+     * tenant degrade to a single-factor login.
+     */
+    @ExceptionHandler(AuthFlowUnavailableException.class)
+    public ResponseEntity<ErrorResponse> handleAuthFlowUnavailable(
+            AuthFlowUnavailableException ex,
+            HttpServletRequest request) {
+        log.error("Auth-flow unavailable during login: {}", ex.getMessage());
+
+        ErrorResponse error = ErrorResponse.of(
+                HttpStatus.SERVICE_UNAVAILABLE.value(),
+                ex.getErrorCode(),
+                ex.getMessage(),
+                request.getRequestURI()
+        );
+
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(error);
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorResponse> handleGenericException(
             Exception ex,

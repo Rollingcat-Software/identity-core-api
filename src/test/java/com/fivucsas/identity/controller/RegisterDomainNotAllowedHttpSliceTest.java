@@ -133,6 +133,7 @@ class RegisterDomainNotAllowedHttpSliceTest {
     @MockBean private com.fivucsas.identity.application.service.PuzzleLayerPolicy puzzleLayerPolicy;
     @MockBean private com.fivucsas.identity.application.port.output.PuzzleSessionGuardPort puzzleSessionGuard;
     @MockBean private com.fivucsas.identity.application.service.attestation.AttestationChallengeIssuer attestationChallengeIssuer;
+    @MockBean private com.fivucsas.identity.application.service.authorTrial.AuthorTrialRecorder authorTrialRecorder;
 
     private JpaTenantRepository jpaTenantRepository;
     private TenantEmailDomainRepository tenantEmailDomainRepository;

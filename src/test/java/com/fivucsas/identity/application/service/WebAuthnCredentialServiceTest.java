@@ -149,11 +149,31 @@ class WebAuthnCredentialServiceTest {
             when(c.getTransports()).thenReturn("internal");
             when(credentialRepository.findById(id)).thenReturn(Optional.of(c));
             when(credentialRepository.findAllByUserId(userId)).thenReturn(List.of());
+            when(manageEnrollmentUseCase.hasEnrollment(userId, AuthMethodType.FINGERPRINT)).thenReturn(true);
 
             service.deleteById(id, owner -> true);
 
             verify(credentialRepository).deleteById(id);
             verify(manageEnrollmentUseCase).revokeEnrollment(userId, AuthMethodType.FINGERPRINT);
+        }
+
+        @Test
+        @DisplayName("Y8: deletes the last platform passkey without throwing when no enrollment row exists")
+        void lastPlatformCredentialWithoutEnrollmentRowDoesNotThrow() {
+            UUID id = UUID.randomUUID();
+            WebAuthnCredential c = mock(WebAuthnCredential.class);
+            when(c.ownerId()).thenReturn(userId);
+            when(c.getTransports()).thenReturn("internal");
+            when(credentialRepository.findById(id)).thenReturn(Optional.of(c));
+            when(credentialRepository.findAllByUserId(userId)).thenReturn(List.of());
+            // No FINGERPRINT enrollment row: revokeEnrollment would throw and poison
+            // the caller's transaction (rollback-only → 500 on commit).
+            when(manageEnrollmentUseCase.hasEnrollment(userId, AuthMethodType.FINGERPRINT)).thenReturn(false);
+
+            service.deleteById(id, owner -> true);
+
+            verify(credentialRepository).deleteById(id);
+            verify(manageEnrollmentUseCase, never()).revokeEnrollment(any(), any());
         }
 
         @Test
@@ -215,11 +235,28 @@ class WebAuthnCredentialServiceTest {
             when(c.getTransports()).thenReturn("internal");
             when(credentialRepository.findByCredentialId("credId")).thenReturn(Optional.of(c));
             when(credentialRepository.findAllByUserId(userId)).thenReturn(List.of());
+            when(manageEnrollmentUseCase.hasEnrollment(userId, AuthMethodType.FINGERPRINT)).thenReturn(true);
 
             service.deleteByCredentialId("credId", owner -> true);
 
             verify(credentialRepository).deleteByCredentialId("credId");
             verify(manageEnrollmentUseCase).revokeEnrollment(userId, AuthMethodType.FINGERPRINT);
+        }
+
+        @Test
+        @DisplayName("Y8: deletes the last platform passkey without throwing when no enrollment row exists")
+        void lastPlatformCredentialWithoutEnrollmentRowDoesNotThrow() {
+            WebAuthnCredential c = mock(WebAuthnCredential.class);
+            when(c.ownerId()).thenReturn(userId);
+            when(c.getTransports()).thenReturn("internal");
+            when(credentialRepository.findByCredentialId("credId")).thenReturn(Optional.of(c));
+            when(credentialRepository.findAllByUserId(userId)).thenReturn(List.of());
+            when(manageEnrollmentUseCase.hasEnrollment(userId, AuthMethodType.FINGERPRINT)).thenReturn(false);
+
+            service.deleteByCredentialId("credId", owner -> true);
+
+            verify(credentialRepository).deleteByCredentialId("credId");
+            verify(manageEnrollmentUseCase, never()).revokeEnrollment(any(), any());
         }
 
         @Test

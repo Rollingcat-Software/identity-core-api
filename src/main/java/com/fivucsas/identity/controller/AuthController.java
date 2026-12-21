@@ -11,6 +11,7 @@ import com.fivucsas.identity.application.dto.response.UserResponse;
 import com.fivucsas.identity.application.port.input.*;
 import com.fivucsas.identity.application.port.output.AuthFlowRepositoryPort;
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
+import com.fivucsas.identity.application.service.mfa.MfaFailureReasons;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
 import com.fivucsas.identity.domain.model.auth.OperationType;
 import com.fivucsas.identity.infrastructure.totp.TotpService;
@@ -114,6 +115,8 @@ public class AuthController {
     private final com.fivucsas.identity.application.service.mfa.AvailableMethodsResolver availableMethodsResolver;
     private final com.fivucsas.identity.application.service.PuzzleLayerPolicy puzzleLayerPolicy;
     private final PuzzleSessionGuardPort puzzleSessionGuard;
+    private final com.fivucsas.identity.application.service.authorTrial.AuthorTrialRecorder
+            authorTrialRecorder;
     private final com.fivucsas.identity.application.service.attestation.AttestationChallengeIssuer
             attestationChallengeIssuer;
 
@@ -1219,6 +1222,25 @@ public class AuthController {
                     .body(Map.of("message", "Puzzle step is not configured"));
         }
 
+        // Authors-only trial (V90): a trial attempt forces exactly ONE specific
+        // challenge. The server-side round plan already chose the action, so the
+        // issued session is the real PUZZLE session with count=1/easy (bio v2 would
+        // raise a standard session to >= 2 challenges; one per attempt is what makes
+        // a round cover every configured challenge exactly once). Binding still comes
+        // from the tenant flow. One bio session per attempt, so the per-challenge
+        // failure cap cannot be reset by a second CREATE.
+        java.util.Optional<com.fivucsas.identity.application.service.authorTrial.AuthorTrialRecorder.TrialSession>
+                trialSession = authorTrialRecorder.trialSession(mfaSession.getId());
+        if (trialSession.isPresent()) {
+            var trial = trialSession.get();
+            if (trial.puzzleSessionId() != null && !trial.puzzleSessionId().isBlank()) {
+                return ResponseEntity.status(HttpStatus.CONFLICT)
+                        .body(Map.of("message", "TRIAL_SESSION_ALREADY_CREATED"));
+            }
+            policy = new PuzzleStepPolicy(List.of(trial.challenge()), 1, "easy",
+                    policy.alsoMatchFaceIdentity());
+        }
+
         // S2: bound the number of bio puzzle sessions per MFA session token, so the
         // bio per-session attempt cap cannot be reset by creating new sessions.
         // Counted BEFORE the bio call (failed creates count too). Fail CLOSED when
@@ -1258,6 +1280,11 @@ public class AuthController {
                 ? PuzzleSessionGuardPort.CONTRACT_V2
                 : PuzzleSessionGuardPort.CONTRACT_V1;
         puzzleSessionGuard.recordTraceContract(String.valueOf(sessionId), contract, PUZZLE_CONTRACT_RECORD_TTL);
+        if (trialSession.isPresent()) {
+            authorTrialRecorder.puzzleSessionCreated(trialSession.get().attemptId(),
+                    String.valueOf(sessionId), contract,
+                    issuedAction(bioResponse, trialSession.get().challenge()));
+        }
         log.info("AUDIT: PUZZLE session created — userId={}, tenantId={}, count={}, contract={}, create={}/{}",
                 userId, tenantId, policy.count(), contract, creates, MAX_PUZZLE_SESSIONS_PER_MFA_SESSION);
         // Attested puzzle binding (default OFF): issue a single-use hardware-attestation
@@ -1336,7 +1363,22 @@ public class AuthController {
             return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
                     .body(bioResponse != null ? bioResponse : Map.of("message", "Puzzle challenge submit failed"));
         }
+        authorTrialRecorder.challengeSubmitted(sessionId,
+                Boolean.TRUE.equals(bioResponse.get("verified")),
+                asString(bioResponse.get("reason_code")));
         return ResponseEntity.ok(bioResponse);
+    }
+
+    /** The action bio actually issued (first challenge), fallback when absent. */
+    private static String issuedAction(Map<String, Object> bioResponse, String fallback) {
+        Object challenges = bioResponse == null ? null : bioResponse.get("challenges");
+        if (challenges instanceof List<?> list && !list.isEmpty() && list.get(0) instanceof Map<?, ?> first) {
+            Object action = first.get("action");
+            if (action != null) {
+                return String.valueOf(action);
+            }
+        }
+        return fallback;
     }
 
     /**
@@ -1502,38 +1544,38 @@ public class AuthController {
      */
     private String resolveFailureReason(AuthMethodType methodType, Map<String, Object> data) {
         return switch (methodType) {
-            case PASSWORD -> "invalid_password";
+            case PASSWORD -> MfaFailureReasons.INVALID_PASSWORD;
             case EMAIL_OTP, SMS_OTP -> {
                 String code = data != null ? (String) data.get("code") : null;
-                yield (code == null || code.isBlank()) ? "missing_otp_code" : "invalid_or_expired_otp";
+                yield (code == null || code.isBlank()) ? MfaFailureReasons.MISSING_OTP_CODE : MfaFailureReasons.INVALID_OR_EXPIRED_OTP;
             }
             case TOTP -> {
                 String code = data != null ? (String) data.get("code") : null;
-                yield (code == null || code.isBlank()) ? "missing_totp_code" : "invalid_totp_code";
+                yield (code == null || code.isBlank()) ? MfaFailureReasons.MISSING_TOTP_CODE : MfaFailureReasons.INVALID_TOTP_CODE;
             }
             case FACE -> {
                 String image = data != null ? (String) data.get("image") : null;
-                yield (image == null || image.isBlank()) ? "missing_face_image" : "face_verification_failed";
+                yield (image == null || image.isBlank()) ? MfaFailureReasons.MISSING_FACE_IMAGE : MfaFailureReasons.FACE_VERIFICATION_FAILED;
             }
             case VOICE -> {
                 String voiceData = data != null ? (String) data.get("voiceData") : null;
-                yield (voiceData == null || voiceData.isBlank()) ? "missing_voice_data" : "voice_verification_failed";
+                yield (voiceData == null || voiceData.isBlank()) ? MfaFailureReasons.MISSING_VOICE_DATA : MfaFailureReasons.VOICE_VERIFICATION_FAILED;
             }
             case FINGERPRINT, HARDWARE_KEY -> {
                 // P0 FIX (Investigation 2026-05-07 F1): the legacy /2fa/verify-method
                 // route cannot verify WebAuthn assertions (no challenge handshake);
                 // we now fail closed and steer callers to the canonical paths.
-                yield "legacy_route_unsupported_use_webauthn_authenticate";
+                yield MfaFailureReasons.LEGACY_ROUTE_UNSUPPORTED_USE_WEBAUTHN_AUTHENTICATE;
             }
             case QR_CODE -> {
                 String token = data != null ? (String) data.get("token") : null;
-                yield (token == null || token.isBlank()) ? "missing_qr_token" : "invalid_qr_token";
+                yield (token == null || token.isBlank()) ? MfaFailureReasons.MISSING_QR_TOKEN : MfaFailureReasons.INVALID_QR_TOKEN;
             }
             case NFC_DOCUMENT -> {
                 String nfcData = data != null ? (String) data.get("nfcData") : null;
-                yield (nfcData == null || nfcData.isBlank()) ? "missing_nfc_data" : "nfc_card_not_found_or_not_owned";
+                yield (nfcData == null || nfcData.isBlank()) ? MfaFailureReasons.MISSING_NFC_DATA : MfaFailureReasons.NFC_CARD_NOT_FOUND_OR_NOT_OWNED;
             }
-            default -> "verification_failed";
+            default -> MfaFailureReasons.VERIFICATION_FAILED;
         };
     }
 

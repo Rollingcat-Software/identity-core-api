@@ -94,7 +94,12 @@ public class VerifyMfaStepService {
     private final com.fivucsas.identity.application.port.input.ManageDeviceUseCase manageDeviceUseCase;
     // #285: short transactions around the factor check; side effects after them.
     private final TransactionRunner transactionRunner;
+    // Authors-only trial (V90): records the authoritative accept on MFA completion.
+    // Observation only; a no-op for every non-trial tenant.
+    private final com.fivucsas.identity.application.service.authorTrial.AuthorTrialRecorder
+            authorTrialRecorder;
 
+    /** Wiring without the trial recorder (tests). */
     public VerifyMfaStepService(
             List<VerifyMfaStepHandler> handlerBeans,
             MfaSessionRepository mfaSessionRepository,
@@ -109,6 +114,29 @@ public class VerifyMfaStepService {
             com.fivucsas.identity.application.service.LoginAccountStateGuard loginAccountStateGuard,
             com.fivucsas.identity.application.port.input.ManageDeviceUseCase manageDeviceUseCase,
             TransactionRunner transactionRunner) {
+        this(handlerBeans, mfaSessionRepository, userRepository, authFlowRepository,
+                enrollmentHealthService, tokenGenerator, refreshTokenService, auditLogPort,
+                availableMethodsResolver, tenantAuthMethodPolicy, loginAccountStateGuard,
+                manageDeviceUseCase, transactionRunner,
+                com.fivucsas.identity.application.service.authorTrial.AuthorTrialRecorder.NO_OP);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public VerifyMfaStepService(
+            List<VerifyMfaStepHandler> handlerBeans,
+            MfaSessionRepository mfaSessionRepository,
+            UserRepository userRepository,
+            AuthFlowRepositoryPort authFlowRepository,
+            EnrollmentHealthService enrollmentHealthService,
+            TokenGenerationPort tokenGenerator,
+            RefreshTokenService refreshTokenService,
+            AuditLogPort auditLogPort,
+            AvailableMethodsResolver availableMethodsResolver,
+            com.fivucsas.identity.application.service.TenantAuthMethodPolicy tenantAuthMethodPolicy,
+            com.fivucsas.identity.application.service.LoginAccountStateGuard loginAccountStateGuard,
+            com.fivucsas.identity.application.port.input.ManageDeviceUseCase manageDeviceUseCase,
+            TransactionRunner transactionRunner,
+            com.fivucsas.identity.application.service.authorTrial.AuthorTrialRecorder authorTrialRecorder) {
         Map<AuthMethodType, VerifyMfaStepHandler> map = new EnumMap<>(AuthMethodType.class);
         for (VerifyMfaStepHandler h : handlerBeans) {
             VerifyMfaStepHandler prior = map.put(h.supports(), h);
@@ -131,6 +159,7 @@ public class VerifyMfaStepService {
         this.loginAccountStateGuard = loginAccountStateGuard;
         this.manageDeviceUseCase = manageDeviceUseCase;
         this.transactionRunner = transactionRunner;
+        this.authorTrialRecorder = authorTrialRecorder;
     }
 
     /**
@@ -419,7 +448,9 @@ public class VerifyMfaStepService {
         }
 
         if (!result.valid()) {
-            String reason = resolveFailureReason(methodType, data);
+            String reason = result.failureReason() != null
+                    ? result.failureReason()
+                    : resolveFailureReason(methodType, data);
             log.warn("AUDIT: MFA step failed — method: {}, reason: {}, userId={}, step: {}/{}, ip={}, userAgent={}",
                     req.method(), reason, userId, session.getCurrentStep(),
                     session.getTotalSteps(), req.clientIp(), req.userAgent());
@@ -610,6 +641,9 @@ public class VerifyMfaStepService {
                                               DeferredEffects effects) {
         session.complete();
         mfaSessionRepository.save(session);
+        // Authors-only trial (V90): the real login machinery is the ONLY source of
+        // an accept. Observation only — the recorder never blocks or fails a login.
+        authorTrialRecorder.accepted(session.getId(), session.getTenantId());
 
         // SECURITY (defect K3): the WHOLE MFA flow is now complete: the only
         // point that clears every factor's strike counter, once this transaction
@@ -813,36 +847,39 @@ public class VerifyMfaStepService {
      */
     private String resolveFailureReason(AuthMethodType methodType, Map<String, Object> data) {
         return switch (methodType) {
-            case PASSWORD -> "invalid_password";
+            case PASSWORD -> MfaFailureReasons.INVALID_PASSWORD;
             case EMAIL_OTP, SMS_OTP -> {
                 String code = data != null ? (String) data.get("code") : null;
-                yield (code == null || code.isBlank()) ? "missing_otp_code" : "invalid_or_expired_otp";
+                yield (code == null || code.isBlank()) ? MfaFailureReasons.MISSING_OTP_CODE : MfaFailureReasons.INVALID_OR_EXPIRED_OTP;
             }
             case TOTP -> {
                 String code = data != null ? (String) data.get("code") : null;
-                yield (code == null || code.isBlank()) ? "missing_totp_code" : "invalid_totp_code";
+                yield (code == null || code.isBlank()) ? MfaFailureReasons.MISSING_TOTP_CODE : MfaFailureReasons.INVALID_TOTP_CODE;
             }
             case FACE -> {
                 String image = data != null ? (String) data.get("image") : null;
-                yield (image == null || image.isBlank()) ? "missing_face_image" : "face_verification_failed";
+                boolean hasEmbedding = data != null && data.get("embedding") != null;
+                yield (hasEmbedding || (image != null && !image.isBlank()))
+                        ? MfaFailureReasons.FACE_VERIFICATION_FAILED
+                        : MfaFailureReasons.MISSING_FACE_IMAGE;
             }
             case VOICE -> {
                 String voiceData = data != null ? (String) data.get("voiceData") : null;
-                yield (voiceData == null || voiceData.isBlank()) ? "missing_voice_data" : "voice_verification_failed";
+                yield (voiceData == null || voiceData.isBlank()) ? MfaFailureReasons.MISSING_VOICE_DATA : MfaFailureReasons.VOICE_VERIFICATION_FAILED;
             }
             case FINGERPRINT, HARDWARE_KEY -> {
                 String assertion = data != null ? (String) data.get("assertion") : null;
-                yield (assertion == null || assertion.isBlank()) ? "missing_webauthn_assertion" : "webauthn_verification_failed";
+                yield (assertion == null || assertion.isBlank()) ? MfaFailureReasons.MISSING_WEBAUTHN_ASSERTION : MfaFailureReasons.WEBAUTHN_VERIFICATION_FAILED;
             }
             case QR_CODE -> {
                 String token = data != null ? (String) data.get("token") : null;
-                yield (token == null || token.isBlank()) ? "missing_qr_token" : "invalid_qr_token";
+                yield (token == null || token.isBlank()) ? MfaFailureReasons.MISSING_QR_TOKEN : MfaFailureReasons.INVALID_QR_TOKEN;
             }
             case NFC_DOCUMENT -> {
                 String nfcData = data != null ? (String) data.get("nfcData") : null;
-                yield (nfcData == null || nfcData.isBlank()) ? "missing_nfc_data" : "nfc_card_not_found_or_not_owned";
+                yield (nfcData == null || nfcData.isBlank()) ? MfaFailureReasons.MISSING_NFC_DATA : MfaFailureReasons.NFC_CARD_NOT_FOUND_OR_NOT_OWNED;
             }
-            default -> "verification_failed";
+            default -> MfaFailureReasons.VERIFICATION_FAILED;
         };
     }
 

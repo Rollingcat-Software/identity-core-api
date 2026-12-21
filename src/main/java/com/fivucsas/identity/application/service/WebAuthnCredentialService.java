@@ -160,6 +160,17 @@ public class WebAuthnCredentialService {
         });
 
         if (!anyOfSameType) {
+            // Y8 — only revoke when an enrollment row exists. revokeEnrollment
+            // throws EntityNotFoundException for a user who never had a row (a
+            // legacy FINGERPRINT-less account deleting its last platform
+            // passkey); that RuntimeException marks THIS transaction
+            // rollback-only even when caught here, so the commit fails with a
+            // 500 and the credential deletion is lost.
+            if (!manageEnrollmentUseCase.hasEnrollment(userId, methodType)) {
+                log.debug("No {} enrollment row for user {}; nothing to revoke after last credential deleted",
+                        methodType, userId);
+                return;
+            }
             try {
                 manageEnrollmentUseCase.revokeEnrollment(userId, methodType);
                 log.info("Auto-revoked {} enrollment for user {} after last credential deleted", methodType, userId);
