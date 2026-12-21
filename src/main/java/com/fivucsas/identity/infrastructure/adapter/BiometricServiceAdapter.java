@@ -1023,7 +1023,10 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         } catch (HttpClientErrorException e) {
             circuitBreaker.onSuccess();
             throw e;
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
+            // Every way out settles the permit: an Error must also count as a
+            // failed probe, otherwise the breaker stays HALF_OPEN with the
+            // permit consumed and never admits another call.
             circuitBreaker.onFailure();
             throw e;
         } finally {

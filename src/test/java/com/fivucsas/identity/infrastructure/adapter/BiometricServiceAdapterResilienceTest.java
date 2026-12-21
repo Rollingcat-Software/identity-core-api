@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
@@ -189,6 +190,36 @@ class BiometricServiceAdapterResilienceTest {
             callers.shutdownNow();
             server.stop(0);
         }
+    }
+
+    @Test
+    @DisplayName("an Error thrown by a half-open probe reopens the breaker and releases the probe permit")
+    void halfOpenProbe_throwsError_reopensBreakerAndRecovers() throws Exception {
+        BiometricServiceAdapter adapter = adapterWithDefaults(10, 2, 60, 1);
+        MockRestServiceServer mock = bindMock(adapter);
+
+        mock.expect(requestTo(failingUrl("/verify-embedding")))
+                .andRespond(withStatus(HttpStatus.BAD_GATEWAY));
+        mock.expect(requestTo(failingUrl("/verify-embedding")))
+                .andRespond(withStatus(HttpStatus.BAD_GATEWAY));
+        mock.expect(requestTo(failingUrl("/verify-embedding")))
+                .andRespond(request -> {
+                    throw new AssertionError("probe failed with an Error");
+                });
+        mock.expect(requestTo(failingUrl("/verify-embedding")))
+                .andRespond(withSuccess("{\"verified\":true}", MediaType.APPLICATION_JSON));
+        adapter.verifyEmbedding("tenant", USER_ID, List.of(0.1));
+        adapter.verifyEmbedding("tenant", USER_ID, List.of(0.1));
+
+        Thread.sleep(100);
+        assertThatThrownBy(() -> adapter.verifyEmbedding("tenant", USER_ID, List.of(0.1)))
+                .isInstanceOf(AssertionError.class)
+                .hasMessage("probe failed with an Error");
+
+        Thread.sleep(100);
+        assertThat(adapter.verifyEmbedding("tenant", USER_ID, List.of(0.1)))
+                .containsEntry("verified", true);
+        mock.verify();
     }
 
     @Test
