@@ -635,5 +635,38 @@ class FaceVerifyMfaStepHandlerTest {
             assertThat(r.isChallenge()).isFalse();
             verifyNoInteractions(audit);
         }
+
+        @Test
+        @DisplayName("ENFORCE: unpaired embedding is refused with FACE_IMAGE_REQUIRED, no bio verification")
+        void enforce_unpairedEmbedding_isRefused() {
+            unpaired();
+
+            MfaStepResult r = handler(true, "ENFORCE").verify(session, user, Map.of("embedding", EMBEDDING));
+
+            assertThat(r.valid()).isFalse();
+            assertThat(r.isChallenge()).isTrue();
+            assertThat(r.challengeResponse())
+                    .containsEntry("status", "FACE_IMAGE_REQUIRED")
+                    .containsEntry("requiredInput", "image");
+            verifyNoInteractions(bio);
+            verify(audit).logSecurityEvent(eq(USER_ID.toString()), eq("FACE_IMAGE_REQUIRED"),
+                    eq("10.0.0.9"), contains("pairing=NO_PUZZLE"));
+        }
+
+        @Test
+        @DisplayName("ENFORCE: paired embedding (bound PUZZLE on this vector) is accepted through verifyEmbedding")
+        void enforce_pairedEmbedding_isAccepted() {
+            paired();
+            embeddingMatches();
+
+            MfaStepResult r = handler(true, "ENFORCE").verify(session, user, Map.of("embedding", EMBEDDING));
+
+            assertThat(r.valid()).isTrue();
+            assertThat(r.isChallenge()).isFalse();
+            verify(bio, times(1)).verifyEmbedding(eq(TENANT_ID.toString()), eq(USER_ID), eq(EMBEDDING));
+            verify(bio, never()).verifyFace(any(), any());
+            verify(audit).logSecurityEvent(eq(USER_ID.toString()), eq("FACE_EMBEDDING_PAIRED"),
+                    eq("10.0.0.9"), contains("pairing=PAIRED"));
+        }
     }
 }
