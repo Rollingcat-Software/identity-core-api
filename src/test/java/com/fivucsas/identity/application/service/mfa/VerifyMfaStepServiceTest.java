@@ -1394,7 +1394,8 @@ class VerifyMfaStepServiceTest {
             MfaSession session = sessionAtStep(2, 2, "[\"PASSWORD\"]");
             when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN)).thenReturn(Optional.of(session));
             when(faceHandler.callsRemoteService()).thenReturn(true);
-            when(faceHandler.verify(any(), any(), any())).thenThrow(new RuntimeException("bio timeout"));
+            when(faceHandler.verify(any(), any(), any()))
+                    .thenThrow(new RuntimeException(new java.net.SocketTimeoutException("bio timeout")));
 
             VerifyMfaStepResponse result = service.execute(req("FACE", Map.of("image", "base64data")));
 
@@ -1562,6 +1563,63 @@ class VerifyMfaStepServiceTest {
             assertThat(result.body()).containsEntry("status", "CHALLENGE");
             verify(loginAccountStateGuard).releaseAttempt(rUserId, AuthMethodType.PASSWORD);
             verify(loginAccountStateGuard, never()).recordReservedFailure(any(), any(), any(), any(), any());
+        }
+
+        @Test
+        void malformedInput_isBadRequest_beforeAnyReservationOrHandlerCall() {
+            MfaSession session = sessionAtStep(1, 2, "[]");
+            when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN)).thenReturn(Optional.of(session));
+
+            VerifyMfaStepResponse result = service.execute(req("PASSWORD", Map.of("password", 123)));
+
+            assertThat(result.status()).isEqualTo(VerifyMfaStepResponse.Status.BAD_REQUEST);
+            verify(loginAccountStateGuard, never()).reserveAttempt(any(), any(), any(), any(), any());
+            verify(passwordHandler, never()).verify(any(), any(), any());
+            verify(loginAccountStateGuard, never()).releaseAttempt(any(), any());
+        }
+
+        @Test
+        void handlerExceptionThatJudgedNoGuess_givesTheReservationBack() {
+            MfaSession session = sessionAtStep(1, 2, "[]");
+            when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN)).thenReturn(Optional.of(session));
+            when(passwordHandler.verify(any(), any(), any())).thenThrow(new ClassCastException("bad payload"));
+
+            VerifyMfaStepResponse result = service.execute(req("PASSWORD", Map.of("password", "x")));
+
+            assertThat(result.status()).isEqualTo(VerifyMfaStepResponse.Status.BAD_REQUEST);
+            verify(loginAccountStateGuard).reserveAttempt(eq(rUserId), eq(AuthMethodType.PASSWORD), any(),
+                    eq(CLIENT_IP), any(com.fivucsas.identity.application.service.transaction.DeferredEffects.class));
+            verify(loginAccountStateGuard).releaseAttempt(rUserId, AuthMethodType.PASSWORD);
+            verify(loginAccountStateGuard, never()).recordReservedFailure(any(), any(), any(), any(), any());
+        }
+
+        @Test
+        void handlerTimeoutException_keepsTheReservation() {
+            MfaSession session = sessionAtStep(1, 2, "[]");
+            when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN)).thenReturn(Optional.of(session));
+            when(passwordHandler.verify(any(), any(), any()))
+                    .thenThrow(new RuntimeException(new java.net.SocketTimeoutException("timeout")));
+
+            VerifyMfaStepResponse result = service.execute(req("PASSWORD", Map.of("password", "x")));
+
+            assertThat(result.body()).containsEntry("status", "ERROR");
+            verify(loginAccountStateGuard, never()).releaseAttempt(any(), any());
+            verify(loginAccountStateGuard, never()).recordReservedFailure(any(), any(), any(), any(), any());
+        }
+
+        @Test
+        void secondTransactionDomainRefusal_keepsItsOwnStatus() {
+            MfaSession atGate = sessionAtStep(2, 2, "[\"PASSWORD\"]");
+            when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN))
+                    .thenReturn(Optional.of(atGate))
+                    .thenThrow(new com.fivucsas.identity.domain.exception.AccountLockedException(60L));
+            stubFaceRemote(MfaStepResult.ok());
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                    () -> service.execute(req("FACE", Map.of("image", "base64data"))))
+                    .isInstanceOf(com.fivucsas.identity.domain.exception.AccountLockedException.class);
+            verify(loginAccountStateGuard).releaseAttempt(rUserId, AuthMethodType.FACE);
+            verify(loginAccountStateGuard, never()).recordSuccess(any(), any());
         }
 
         @Test

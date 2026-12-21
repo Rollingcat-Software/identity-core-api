@@ -216,6 +216,19 @@ public class VerifyMfaStepService {
                 }
                 log.error("AUDIT: MFA step second transaction failed — method: {}, userId={}, ip={}, userAgent={}",
                         req.method(), awaiting.session().getUserId(), req.clientIp(), req.userAgent(), e);
+                boolean challengeRequest = awaiting.data() != null
+                        && "challenge".equals(awaiting.data().get("action"));
+                if (isDomainStatusFailure(e)) {
+                    // AccountLocked (423), AccountNotActive (403), AuthMethodDisabled (4xx)
+                    // and OTP-exhausted (429) keep their own HTTP status.
+                    if (verified.reserved() && verified.outcome().isProvableSuccess()) {
+                        releaseReservationSafely(awaiting.user().getId(), awaiting.handler().supports(),
+                                "second transaction refused by a gate");
+                        auditFailedSafely(awaiting.session().getUserId().toString(), req.method(),
+                                "valid_code_not_applied_apply_failed", req.clientIp(), req.userAgent());
+                    }
+                    throw e;
+                }
                 if (verified.reserved() && verified.outcome().isProvableSuccess()) {
                     releaseReservationSafely(awaiting.user().getId(), awaiting.handler().supports(),
                             "second transaction failed");
@@ -223,6 +236,11 @@ public class VerifyMfaStepService {
                             "valid_code_not_applied_apply_failed", req.clientIp(), req.userAgent());
                     return VerifyMfaStepResponse.retryableError("STEP_NOT_APPLIED",
                             "Verification could not be completed. Please try again.");
+                }
+                if (challengeRequest) {
+                    auditFailedSafely(awaiting.session().getUserId().toString(), req.method(),
+                            "challenge-error: " + e.getClass().getSimpleName(), req.clientIp(), req.userAgent());
+                    return VerifyMfaStepResponse.error("Challenge could not be created");
                 }
                 auditFailedSafely(awaiting.session().getUserId().toString(), req.method(),
                         "step_apply_error: " + e.getClass().getSimpleName(), req.clientIp(), req.userAgent());
@@ -259,6 +277,26 @@ public class VerifyMfaStepService {
             auditFailedSafely(awaiting.session().getUserId().toString(), req.method(),
                     "valid_code_not_applied_" + notAppliedSuffix(attempt), req.clientIp(), req.userAgent());
         }
+    }
+
+    /** Exceptions that carry their own HTTP status (kept by the controller's handler). */
+    private static boolean isDomainStatusFailure(RuntimeException e) {
+        return e instanceof com.fivucsas.identity.domain.exception.AccountLockedException
+                || e instanceof com.fivucsas.identity.domain.exception.AccountNotActiveException
+                || e instanceof com.fivucsas.identity.domain.exception.AuthMethodDisabledException
+                || e instanceof OtpAttemptsExhaustedException;
+    }
+
+    /** Timeout / transport failures are ambiguous guesses: the reservation must stay. */
+    private static boolean isTimeoutOrTransportFailure(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof java.io.IOException
+                    || t instanceof java.util.concurrent.TimeoutException
+                    || t instanceof org.springframework.web.client.RestClientException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isStepApplied(StepAttempt attempt) {
@@ -484,6 +522,19 @@ public class VerifyMfaStepService {
 
         Map<String, Object> data = req.data() != null ? req.data() : Map.of();
 
+        // Malformed payload (wrong JSON type for a string/list/object field) is a
+        // 400 BEFORE any reservation, in every handler: no strike for a request
+        // that judged no guess.
+        String inputError = MfaStepInputValidator.validate(methodType, data);
+        if (inputError != null) {
+            log.warn("AUDIT: MFA step rejected — malformed input for method {}, userId={}: {}",
+                    methodType, session.getUserId(), inputError);
+            String sessionUserId = session.getUserId().toString();
+            effects.afterCompletion(() -> auditLogPort.logMfaStepFailed(sessionUserId, req.method(),
+                    "malformed_input", req.clientIp(), req.userAgent()));
+            return new Finished(VerifyMfaStepResponse.badRequest("Invalid request payload: " + inputError));
+        }
+
         // WebAuthn two-phase flow: a request with action=challenge produces a
         // server challenge that the browser feeds to navigator.credentials.get
         // — it does not VERIFY anything yet. The original
@@ -559,17 +610,28 @@ public class VerifyMfaStepService {
             log.error("AUDIT: MFA step error — method: {}, userId={}, ip={}, userAgent={}",
                     req.method(), session.getUserId(),
                     req.clientIp(), req.userAgent(), e);
+            // A handler exception that is not a timeout/transport failure judged no
+            // guess (for example a malformed payload that slipped past validation):
+            // give the reservation back, never a free guess for a timeout/crash.
+            boolean noGuessJudged = !isTimeoutOrTransportFailure(e);
+            if (reservationHeld && noGuessJudged) {
+                loginAccountStateGuard.releaseAttempt(userId, methodType);
+            }
             String sessionUserId = session.getUserId().toString();
             String reason = "error: " + e.getClass().getSimpleName();
             effects.afterCompletion(() -> auditLogPort.logMfaStepFailed(sessionUserId, req.method(),
                     reason, req.clientIp(), req.userAgent()));
+            if (e instanceof ClassCastException) {
+                return new Finished(VerifyMfaStepResponse.badRequest("Invalid request payload"));
+            }
             return new Finished(VerifyMfaStepResponse.error("Verification could not be completed"));
         }
 
         if (result.isChallenge()) {
             // No verdict was obtained (for example FACE_IMAGE_REQUIRED or a
-            // WebAuthn challenge): give the reservation back. A remote attempt's
-            // reservation is returned by settleRemoteAttempt after its transaction.
+            // WebAuthn challenge): give the reservation back and audit with its
+            // own reason. A remote attempt's reservation is returned by
+            // settleRemoteAttempt after its transaction.
             if (remote == null && reservationHeld) {
                 loginAccountStateGuard.releaseAttempt(userId, methodType);
             }

@@ -210,6 +210,9 @@ public class LoginAccountStateGuard {
                                DeferredEffects effects) {
         int reserved = loginFactorAttemptRepository.reserveAttempt(
                 userId, method.name(), MAX_FAILED_ATTEMPTS, Instant.now().plus(LOCKOUT_DURATION));
+        // The native upsert bypassed the persistence context: refresh this row so
+        // the 423 remaining time and the audit attempt count are never stale.
+        loginFactorAttemptRepository.refreshAttemptCounters(userId, method.name());
         if (reserved == 1) {
             return;
         }
@@ -229,8 +232,11 @@ public class LoginAccountStateGuard {
      * so it can never erase a strike recorded by another request.
      */
     public void releaseAttempt(UUID userId, AuthMethodType method) {
-        transactionRunner.inTransaction(effects ->
-                loginFactorAttemptRepository.releaseAttempt(userId, method.name(), MAX_FAILED_ATTEMPTS));
+        transactionRunner.inTransaction(effects -> {
+            loginFactorAttemptRepository.releaseAttempt(userId, method.name(), MAX_FAILED_ATTEMPTS);
+            loginFactorAttemptRepository.refreshAttemptCounters(userId, method.name());
+            return null;
+        });
     }
 
     /**
@@ -241,6 +247,7 @@ public class LoginAccountStateGuard {
      */
     public boolean recordReservedFailure(UUID userId, AuthMethodType method, String email, String ipAddress,
                                          DeferredEffects effects) {
+        loginFactorAttemptRepository.refreshAttemptCounters(userId, method.name());
         LoginFactorAttempt attempt = loginFactorAttemptRepository
                 .findById(LoginFactorAttemptId.of(userId, method.name()))
                 .orElse(null);

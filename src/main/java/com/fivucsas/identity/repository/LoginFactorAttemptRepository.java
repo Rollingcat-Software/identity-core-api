@@ -27,7 +27,8 @@ import java.util.UUID;
  * cannot resurrect a value read before a concurrent increment committed.
  */
 @Repository
-public interface LoginFactorAttemptRepository extends JpaRepository<LoginFactorAttempt, LoginFactorAttemptId> {
+public interface LoginFactorAttemptRepository extends JpaRepository<LoginFactorAttempt, LoginFactorAttemptId>,
+        LoginFactorAttemptRepositoryCustom {
 
     /**
      * Atomically increments this factor's strike counter and, in the SAME

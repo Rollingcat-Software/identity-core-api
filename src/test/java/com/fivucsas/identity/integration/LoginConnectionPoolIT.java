@@ -59,6 +59,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -320,6 +321,47 @@ class LoginConnectionPoolIT {
                 Integer.class, "%" + clientId + "%"))
                 .as("one durable tenant-mismatch audit row per refused request")
                 .isEqualTo(2 * CONCURRENT_LOGINS);
+    }
+
+    @Test
+    @DisplayName("verifyMfaStep_WhenTwentyParallelWrongTriesOnOneSession_ShouldCapProviderCallsAtTheLimitAndLock")
+    void verifyMfaStep_WhenTwentyParallelWrongTriesOnOneSession_ShouldCapProviderCallsAtTheLimitAndLock()
+            throws Exception {
+        AtomicInteger providerCalls = new AtomicInteger();
+        when(biometricServicePort.faceEnrollmentExists(any(), anyString())).thenReturn(Boolean.TRUE);
+        when(biometricServicePort.verifyEmbedding(anyString(), any(), anyList())).thenAnswer(invocation -> {
+            providerCalls.incrementAndGet();
+            // Slow enough that the parallel requests overlap while the remote call runs.
+            Thread.sleep(150);
+            return Map.of("verified", false);
+        });
+        Tenant tenant = tenant("PoolMfaLock");
+        loginFlow(tenant, step(AuthMethodType.PASSWORD, true), step(AuthMethodType.FACE, true));
+        List<String> emails = users(tenant, "mfa-lock", 1);
+        String sessionToken = mfaSessionTokens(emails).get(0);
+        List<String> attempts = java.util.Collections.nCopies(20, sessionToken);
+
+        List<HttpResponse<String>> responses = concurrently(attempts, this::faceStep);
+
+        assertThat(providerCalls.get())
+                .as("at most MAX_FAILED_ATTEMPTS wrong tries may reach the biometric provider")
+                .isLessThanOrEqualTo(5);
+        assertThat(responses).allSatisfy(response -> {
+            int status = response.statusCode();
+            assertThat(status == 200 || status == 423).as(response.body()).isTrue();
+            if (status == 200) {
+                assertThat(json(response).path("status").asText()).as(response.body()).isEqualTo("FAILED");
+            }
+        });
+        User user = userRepository.findByEmail(emails.get(0)).orElseThrow();
+        Map<String, Object> row = jdbcTemplate.queryForMap(
+                "select failed_attempts, locked_until from login_factor_attempts "
+                        + "where user_id = ? and auth_method = 'FACE'", user.getId());
+        assertThat(((Number) row.get("failed_attempts")).intValue()).isEqualTo(5);
+        assertThat(row.get("locked_until")).as("the factor is locked right afterwards").isNotNull();
+        HttpResponse<String> afterLock = faceStep(sessionToken);
+        assertThat(afterLock.statusCode()).as(afterLock.body()).isEqualTo(423);
+        assertThat(providerCalls.get()).isLessThanOrEqualTo(5);
     }
 
     @FunctionalInterface

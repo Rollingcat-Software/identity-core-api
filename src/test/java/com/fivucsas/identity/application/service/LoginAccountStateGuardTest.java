@@ -423,6 +423,8 @@ class LoginAccountStateGuardTest {
 
         assertThat(faceAttempt().getFailedAttempts()).isEqualTo(LoginAccountStateGuard.MAX_FAILED_ATTEMPTS);
         assertThat(faceAttempt().isLocked()).isTrue();
+        verify(loginFactorAttemptRepository, org.mockito.Mockito.times(LoginAccountStateGuard.MAX_FAILED_ATTEMPTS))
+                .refreshAttemptCounters(userId, AuthMethodType.FACE.name());
 
         assertThatThrownBy(() -> transactionRunner.inTransaction(effects -> {
             guard.reserveAttempt(userId, AuthMethodType.FACE, EMAIL, IP, effects);

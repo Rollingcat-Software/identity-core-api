@@ -21,6 +21,13 @@
   account and tenant gates on the fresh user row before opening the MFA session.
 - SMS_OTP remote verification marks the phone verified only after the verified step is
   applied and committed.
+- Malformed step payloads (wrong JSON type for a field, e.g. a numeric OTP code) are
+  rejected with HTTP 400 before any attempt is reserved, in every method. A handler
+  exception that judged no guess gives the reservation back; timeout/transport failures
+  keep it. Domain refusals in the second transaction keep their own status (423/403/4xx),
+  and the cached factor-attempt row is refreshed after the native upsert so a 423 and its
+  audit row report the right remaining time and attempt count. `LoginConnectionPoolIT`
+  adds a 20-way parallel wrong-try test against PostgreSQL.
 
 ### 2026-12-06 - The MFA step, identifier-first begin and pre-flight keep one connection (#285)
 
