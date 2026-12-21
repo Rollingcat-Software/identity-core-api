@@ -98,6 +98,46 @@ class LoginAccountStateGuardTest {
                     return 1;
                 });
 
+        // Reservation upsert: atomic +1 only when the factor is not locked.
+        lenient().when(loginFactorAttemptRepository.reserveAttempt(
+                        any(), anyString(), anyInt(), any(Instant.class)))
+                .thenAnswer(inv -> {
+                    LoginFactorAttemptId id = LoginFactorAttemptId.of(inv.getArgument(0), inv.getArgument(1));
+                    int maxAttempts = inv.getArgument(2);
+                    Instant lockUntil = inv.getArgument(3);
+                    Counters counters = store.computeIfAbsent(id, key -> new Counters());
+                    boolean elapsedLock = counters.lockedUntil != null
+                            && !counters.lockedUntil.isAfter(Instant.now());
+                    if (counters.lockedUntil != null && !elapsedLock) {
+                        return 0;
+                    }
+                    if (elapsedLock) {
+                        counters.failed = 1;
+                        counters.lockedUntil = maxAttempts <= 1 ? lockUntil : null;
+                    } else {
+                        counters.failed++;
+                        if (counters.failed >= maxAttempts) {
+                            counters.lockedUntil = lockUntil;
+                        }
+                    }
+                    return 1;
+                });
+
+        lenient().when(loginFactorAttemptRepository.releaseAttempt(any(), anyString(), anyInt()))
+                .thenAnswer(inv -> {
+                    Counters counters = store.get(
+                            LoginFactorAttemptId.of(inv.getArgument(0), inv.getArgument(1)));
+                    int maxAttempts = inv.getArgument(2);
+                    if (counters == null || counters.failed <= 0) {
+                        return 0;
+                    }
+                    counters.failed--;
+                    if (counters.lockedUntil != null && counters.failed < maxAttempts) {
+                        counters.lockedUntil = null;
+                    }
+                    return 1;
+                });
+
         lenient().when(loginFactorAttemptRepository.findById(any())).thenAnswer(inv -> {
             LoginFactorAttemptId id = inv.getArgument(0);
             Counters counters = store.get(id);
@@ -369,6 +409,59 @@ class LoginAccountStateGuardTest {
         assertThat(justLocked).isFalse();
         assertThat(counters.failed).isEqualTo(1);
         assertThat(counters.lockedUntil).isNull();
+    }
+
+    @Test
+    @DisplayName("reserveAttempt counts the attempt at once, locks on the last allowed one, and refuses the next")
+    void reserveAttemptIsAtomicAndLocksAtTheLimit() {
+        transactionRunner.inTransaction(effects -> {
+            for (int i = 0; i < LoginAccountStateGuard.MAX_FAILED_ATTEMPTS; i++) {
+                guard.reserveAttempt(userId, AuthMethodType.FACE, EMAIL, IP, effects);
+            }
+            return null;
+        });
+
+        assertThat(faceAttempt().getFailedAttempts()).isEqualTo(LoginAccountStateGuard.MAX_FAILED_ATTEMPTS);
+        assertThat(faceAttempt().isLocked()).isTrue();
+
+        assertThatThrownBy(() -> transactionRunner.inTransaction(effects -> {
+            guard.reserveAttempt(userId, AuthMethodType.FACE, EMAIL, IP, effects);
+            return null;
+        })).isInstanceOf(AccountLockedException.class);
+
+        assertThat(faceAttempt().getFailedAttempts()).isEqualTo(LoginAccountStateGuard.MAX_FAILED_ATTEMPTS);
+    }
+
+    @Test
+    @DisplayName("releaseAttempt gives one reservation back and clears a lock armed by that reservation")
+    void releaseAttemptGivesBackAndClearsOwnLock() {
+        transactionRunner.inTransaction(effects -> {
+            for (int i = 0; i < LoginAccountStateGuard.MAX_FAILED_ATTEMPTS; i++) {
+                guard.reserveAttempt(userId, AuthMethodType.FACE, EMAIL, IP, effects);
+            }
+            return null;
+        });
+        assertThat(faceAttempt().isLocked()).isTrue();
+
+        guard.releaseAttempt(userId, AuthMethodType.FACE);
+
+        assertThat(faceAttempt().getFailedAttempts())
+                .isEqualTo(LoginAccountStateGuard.MAX_FAILED_ATTEMPTS - 1);
+        assertThat(faceAttempt().isLocked()).isFalse();
+    }
+
+    @Test
+    @DisplayName("recordReservedFailure confirms the reservation without incrementing again")
+    void recordReservedFailureDoesNotDoubleCount() {
+        transactionRunner.inTransaction(effects -> {
+            guard.reserveAttempt(userId, AuthMethodType.FACE, EMAIL, IP, effects);
+            guard.recordReservedFailure(userId, AuthMethodType.FACE, EMAIL, IP, effects);
+            return null;
+        });
+
+        assertThat(faceAttempt().getFailedAttempts()).isEqualTo(1);
+        verify(auditLogPort).logAuthenticationFailed(EMAIL, IP,
+                "Invalid credential (method FACE, attempt 1/" + LoginAccountStateGuard.MAX_FAILED_ATTEMPTS + ")");
     }
 
     /** Runs the per-factor check inside a caller transaction, as both login paths do. */

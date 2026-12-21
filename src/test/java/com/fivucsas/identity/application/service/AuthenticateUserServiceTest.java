@@ -962,6 +962,35 @@ class AuthenticateUserServiceTest {
         }
 
         @Test
+        @DisplayName("beginIdentifierLogin: the account gate is checked again before the session is opened")
+        void beginIdentifierLogin_rechecksTheGatesBeforeOpeningTheSession() {
+            UUID tenantId = UUID.randomUUID();
+            User user = tenantUser(tenantId);
+            var emailOtp = method(com.fivucsas.identity.domain.model.auth.AuthMethodType.EMAIL_OTP, false);
+            var loginFlow = flow(tenantId, step(1, emailOtp));
+            when(configDrivenLoginPolicy.isEnabledFor(tenantId)).thenReturn(true);
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    eq(tenantId), eq(com.fivucsas.identity.domain.model.auth.OperationType.APP_LOGIN)))
+                    .thenReturn(Optional.of(loginFlow));
+            when(enrollmentHealthService.validateEnrollments(user.getId())).thenReturn(java.util.Map.of());
+            org.mockito.Mockito.doNothing().doThrow(
+                    new com.fivucsas.identity.domain.exception.AccountLockedException(60L))
+                    .when(loginAccountStateGuard).enforceLoginAllowed(eq(user), eq("test@example.com"),
+                            eq("1.1.1.1"),
+                            any(com.fivucsas.identity.application.service.transaction.DeferredEffects.class));
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> authenticateUserService.beginIdentifierLogin(
+                    "test@example.com", null, "1.1.1.1", "ua"))
+                    .isInstanceOf(com.fivucsas.identity.domain.exception.AccountLockedException.class);
+
+            verify(loginAccountStateGuard, org.mockito.Mockito.times(2)).enforceLoginAllowed(eq(user),
+                    eq("test@example.com"), eq("1.1.1.1"),
+                    any(com.fivucsas.identity.application.service.transaction.DeferredEffects.class));
+            verify(mfaSessionRepository, never()).save(any());
+        }
+
+        @Test
         @DisplayName("beginIdentifierLogin: opens a step-1 session for the configured Layer-1, no password checked")
         void beginIdentifierLogin_opensStepOneSession() {
             UUID tenantId = UUID.randomUUID();
@@ -1369,7 +1398,7 @@ class AuthenticateUserServiceTest {
                     "test@example.com", null, "1.1.1.1", "ua");
 
             assertThat(response.isMfaRequired()).isTrue();
-            assertThat(calls).containsExactly("accountGate:1", "probe:0", "session:1");
+            assertThat(calls).containsExactly("accountGate:1", "probe:0", "accountGate:1", "session:1");
             assertThat(transactionManager.events()).containsExactly("begin", "commit", "begin", "commit");
         }
 

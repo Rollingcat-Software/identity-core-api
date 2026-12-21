@@ -56,6 +56,20 @@ public record VerifyMfaStepResponse(Status status, Map<String, Object> body) {
                 Map.of("status", "ERROR", "message", message));
     }
 
+    /**
+     * A retryable failure: the step was not applied (the verified result was
+     * discarded, or applying it failed) and the client may safely try again. The
+     * factor's attempt reservation was returned, so no strike is held for it.
+     */
+    public static VerifyMfaStepResponse retryableError(String code, String message) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("status", "ERROR");
+        body.put("error", code);
+        body.put("message", message);
+        body.put("retryable", true);
+        return new VerifyMfaStepResponse(Status.OK, body);
+    }
+
     public static VerifyMfaStepResponse badRequest(String message) {
         return new VerifyMfaStepResponse(Status.BAD_REQUEST,
                 Map.of("status", "ERROR", "message", message));
@@ -142,7 +156,9 @@ public record VerifyMfaStepResponse(Status status, Map<String, Object> body) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("status", "ERROR");
         body.put("error", "STEP_ALREADY_PROCESSED");
-        body.put("message", "This MFA step was already processed by another request.");
+        body.put("message", "This MFA step was already processed by another request. "
+                + "Reload the session step and try again if a factor is still required.");
+        body.put("retryable", true);
         body.put("currentStep", currentStep);
         body.put("totalSteps", totalSteps);
         body.put("completedMethods", completedMethods != null ? completedMethods : List.of());

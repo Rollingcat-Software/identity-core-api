@@ -13,6 +13,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
+import java.util.UUID;
 
 @Component
 @RequiredArgsConstructor
@@ -52,8 +53,11 @@ public class SmsOtpVerifyMfaStepHandler implements VerifyMfaStepHandler {
                 return MfaStepResult.fail();
             }
             if (verifiable.verifyCode(phone, code)) {
-                markPhoneVerifiedPort.markPhoneVerified(session.getUserId());
-                return MfaStepResult.ok();
+                // The code is consumed remotely and the handler runs with no
+                // transaction; mark the phone only once the orchestrator has
+                // actually applied and committed the verified step.
+                UUID userId = session.getUserId();
+                return MfaStepResult.ok(() -> markPhoneVerifiedPort.markPhoneVerified(userId));
             }
             return MfaStepResult.fail();
         }

@@ -23,14 +23,28 @@ package com.fivucsas.identity.application.service.mfa;
 public record MfaStepResult(
         boolean valid,
         java.util.Map<String, Object> challengeResponse,
-        String failureReason
+        String failureReason,
+        Runnable onSuccess
 ) {
     public MfaStepResult(boolean valid, java.util.Map<String, Object> challengeResponse) {
-        this(valid, challengeResponse, null);
+        this(valid, challengeResponse, null, null);
+    }
+
+    public MfaStepResult(boolean valid, java.util.Map<String, Object> challengeResponse, String failureReason) {
+        this(valid, challengeResponse, failureReason, null);
     }
 
     public static MfaStepResult ok() {
         return new MfaStepResult(true, null);
+    }
+
+    /**
+     * A passed check with a side effect that must run only once the verified step
+     * has actually been applied and committed (for example marking a phone
+     * verified after a remote SMS check). Never runs when the step is discarded.
+     */
+    public static MfaStepResult ok(Runnable onSuccess) {
+        return new MfaStepResult(true, null, null, onSuccess);
     }
 
     public static MfaStepResult fail() {

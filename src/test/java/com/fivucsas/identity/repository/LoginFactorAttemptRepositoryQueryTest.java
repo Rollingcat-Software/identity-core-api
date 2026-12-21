@@ -90,6 +90,48 @@ class LoginFactorAttemptRepositoryQueryTest {
                 .doesNotContain(";");
     }
 
+    @Test
+    @DisplayName("The attempt reservation is ONE atomic guarded upsert, refused while locked")
+    void reserveAttemptIsAtomicGuardUpsert() throws Exception {
+        Method method = LoginFactorAttemptRepository.class.getMethod(
+                "reserveAttempt", UUID.class, String.class, int.class, Instant.class);
+        Query query = method.getAnnotation(Query.class);
+
+        assertThat(query).isNotNull();
+        assertThat(query.nativeQuery()).isTrue();
+        assertThat(method.getAnnotation(Modifying.class)).isNotNull();
+
+        String sql = normalize(query.value());
+        assertThat(sql)
+                .startsWith("INSERT INTO login_factor_attempts")
+                .contains("ON CONFLICT (user_id, auth_method) DO UPDATE")
+                .contains("WHERE login_factor_attempts.locked_until IS NULL OR login_factor_attempts.locked_until <= now()")
+                .contains("login_factor_attempts.failed_attempts + 1 >= :maxAttempts")
+                .doesNotContain("SELECT")
+                .doesNotContain(";");
+    }
+
+    @Test
+    @DisplayName("Giving a reservation back is ONE conditional decrement that clears only its own lock")
+    void releaseAttemptIsConditionalDecrement() throws Exception {
+        Method method = LoginFactorAttemptRepository.class.getMethod(
+                "releaseAttempt", UUID.class, String.class, int.class);
+        Query query = method.getAnnotation(Query.class);
+
+        assertThat(query).isNotNull();
+        assertThat(query.nativeQuery()).isTrue();
+        assertThat(method.getAnnotation(Modifying.class)).isNotNull();
+
+        String sql = normalize(query.value());
+        assertThat(sql)
+                .startsWith("UPDATE login_factor_attempts")
+                .contains("SET failed_attempts = failed_attempts - 1")
+                .contains("failed_attempts - 1 < :maxAttempts THEN NULL")
+                .contains("AND failed_attempts > 0")
+                .doesNotContain("SELECT")
+                .doesNotContain(";");
+    }
+
     private static String normalize(String sql) {
         return sql.replaceAll("\\s+", " ").trim();
     }

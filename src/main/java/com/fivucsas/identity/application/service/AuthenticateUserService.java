@@ -874,7 +874,7 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         Map<AuthMethodType, Boolean> healthStatus = enrollmentHealthService.validateEnrollments(userId);
 
         return transactionRunner.inTransaction(
-                effects -> openBeginSession(gate.get(), clientId, ipAddress, userAgent, healthStatus));
+                effects -> openBeginSession(gate.get(), clientId, ipAddress, userAgent, healthStatus, effects));
     }
 
     private Optional<AuthFlow> defaultLoginFlowOf(UUID tenantId) {
@@ -916,14 +916,29 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
     }
 
     private AuthenticationResponse openBeginSession(BeginGate gate, String clientId, String ipAddress,
-                                                    String userAgent, Map<AuthMethodType, Boolean> healthStatus) {
-        // Re-read in this transaction: the flow's steps are loaded lazily.
+                                                    String userAgent, Map<AuthMethodType, Boolean> healthStatus,
+                                                    DeferredEffects effects) {
+        // Re-read in this transaction: the flow's steps are loaded lazily, and the
+        // account/tenant gates must hold on the FRESH row right before the session
+        // is opened (the enrollment probe ran outside any transaction in between).
+        Optional<User> freshUser = (gate.user().getEmail() == null || gate.user().getEmail().isBlank())
+                ? Optional.empty()
+                : userRepository.findByEmail(gate.user().getEmail());
+        if (freshUser.isEmpty()) {
+            return decoyBeginResponse();
+        }
+        User user = freshUser.get();
+        loginAccountStateGuard.enforceLoginAllowed(user, user.getEmail(), ipAddress, effects);
+        enforceTenantLock(user, clientId, user.getEmail(), ipAddress, effects::afterCompletion);
+        if (user.getTenant() == null
+                || !configDrivenLoginPolicy.isEnabledFor(user.getTenant().getId())) {
+            return decoyBeginResponse();
+        }
         Optional<AuthFlow> defaultLoginFlow = defaultLoginFlowOf(gate.tenantId());
         if (defaultLoginFlow.isEmpty()) {
             return decoyBeginResponse();
         }
         AuthFlow flow = defaultLoginFlow.get();
-        User user = gate.user();
 
         List<AuthFlowStep> steps = flow.getSteps().stream()
                 .sorted(Comparator.comparingInt(AuthFlowStep::getStepOrder))

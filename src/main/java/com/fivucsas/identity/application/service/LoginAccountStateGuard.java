@@ -192,6 +192,75 @@ public class LoginAccountStateGuard {
     }
 
     /**
+     * Reserves ONE verification attempt on this factor atomically inside the
+     * caller's transaction (the MFA step's first transaction, under the session
+     * row lock, before any remote call). The reservation is counted as a strike at
+     * once, so parallel wrong tries cannot all read the old count, and a crash or
+     * timeout can never hand out a free guess. The lock is armed when the count
+     * reaches {@link #MAX_FAILED_ATTEMPTS}.
+     *
+     * <p>A success or a technical failure where no guess was judged gives the
+     * reservation back through {@link #releaseAttempt}; a judged wrong guess keeps
+     * it as its strike ({@link #recordReservedFailure} only audits it).</p>
+     *
+     * @throws AccountLockedException (HTTP 423) when the factor is already locked
+     *                                by a concurrent request
+     */
+    public void reserveAttempt(UUID userId, AuthMethodType method, String email, String ipAddress,
+                               DeferredEffects effects) {
+        int reserved = loginFactorAttemptRepository.reserveAttempt(
+                userId, method.name(), MAX_FAILED_ATTEMPTS, Instant.now().plus(LOCKOUT_DURATION));
+        if (reserved == 1) {
+            return;
+        }
+        long remaining = loginFactorAttemptRepository.findById(LoginFactorAttemptId.of(userId, method.name()))
+                .map(LoginFactorAttempt::remainingLockSeconds)
+                .orElse(LOCKOUT_DURATION.getSeconds());
+        log.warn("AUDIT: Login failed: email={}, reason: factor_locked ({}), ip={}", email, method, ipAddress);
+        effects.afterCompletion(() -> auditLogPort.logAuthenticationFailed(email, ipAddress,
+                "Auth method " + method + " locked"));
+        throw new AccountLockedException(remaining);
+    }
+
+    /**
+     * Gives a reserved attempt back (a proven success or a technical failure
+     * where no guess was judged). Runs in the caller's transaction when one is
+     * open, otherwise in its own short transaction; a plain conditional UPDATE,
+     * so it can never erase a strike recorded by another request.
+     */
+    public void releaseAttempt(UUID userId, AuthMethodType method) {
+        transactionRunner.inTransaction(effects ->
+                loginFactorAttemptRepository.releaseAttempt(userId, method.name(), MAX_FAILED_ATTEMPTS));
+    }
+
+    /**
+     * Confirms a reserved attempt as a judged failure. The strike is already
+     * counted by {@link #reserveAttempt}, so this only reads the current count
+     * for the audit row and reports whether the factor is now locked. Read inside
+     * the caller's transaction; the audit row runs after it ended.
+     */
+    public boolean recordReservedFailure(UUID userId, AuthMethodType method, String email, String ipAddress,
+                                         DeferredEffects effects) {
+        LoginFactorAttempt attempt = loginFactorAttemptRepository
+                .findById(LoginFactorAttemptId.of(userId, method.name()))
+                .orElse(null);
+        int failedAttempts = attempt == null ? 1 : attempt.getFailedAttempts();
+        boolean justLocked = attempt != null && failedAttempts >= MAX_FAILED_ATTEMPTS
+                && attempt.getLockedUntil() != null;
+        String reason;
+        if (justLocked) {
+            log.warn("AUDIT: Auth factor locked: email={}, method={}, failedAttempts={}, ip={}",
+                    email, method, failedAttempts, ipAddress);
+            reason = "Auth method " + method + " locked after " + MAX_FAILED_ATTEMPTS + " failed attempts";
+        } else {
+            reason = "Invalid credential (method " + method + ", attempt "
+                    + failedAttempts + "/" + MAX_FAILED_ATTEMPTS + ")";
+        }
+        effects.afterCompletion(() -> auditLogPort.logAuthenticationFailed(email, ipAddress, reason));
+        return justLocked;
+    }
+
+    /**
      * Clears the strikes for the ONE factor that just succeeded (own committed
      * tx). Other factors' counters are untouched; that is the K3 fix.
      */

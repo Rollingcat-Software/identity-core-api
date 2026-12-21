@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### 2026-12-21 - MFA step attempt reservation and settlement (security review, #285)
+
+- Every MFA step attempt is reserved atomically in the first transaction, under the
+  session row lock and before any remote call (`login_factor_attempts.reserveAttempt`),
+  so parallel wrong tries cannot share one attempt and a crash or timeout never gives a
+  free guess. Local factors reserve the same way.
+- The reservation is given back on a proven success, on a non-verdict challenge, on a
+  technical failure where no guess was judged (`face_verifier_no_verdict`), and when a
+  consumed valid code cannot be applied (session moved on, replaced by another
+  user's/tenant's session, expired, cancelled, or the second transaction failed). Those
+  discarded valid-code cases keep no strike, write an audit row and answer a clear
+  retryable error (409 `STEP_ALREADY_PROCESSED` / `STEP_NOT_APPLIED`).
+- The second transaction re-checks that the locked session is the same session and
+  owner the gates ran for, in addition to the step/progress check.
+- An audit write failing after commit (step completed / MFA complete) is logged loudly
+  and no longer turns a finished step into an error. `beginIdentifierLogin` re-runs the
+  account and tenant gates on the fresh user row before opening the MFA session.
+- SMS_OTP remote verification marks the phone verified only after the verified step is
+  applied and committed.
+
 ### 2026-12-06 - The MFA step, identifier-first begin and pre-flight keep one connection (#285)
 
 - `POST /auth/mfa/step` (`VerifyMfaStepService.execute`) is no longer one `@Transactional`
