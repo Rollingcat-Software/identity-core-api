@@ -7,6 +7,7 @@ import com.fivucsas.identity.application.port.input.AuthenticateUserUseCase;
 import com.fivucsas.identity.application.port.input.AuthorTrialUseCase;
 import com.fivucsas.identity.application.port.input.ManageEnrollmentUseCase;
 import com.fivucsas.identity.application.port.output.AuthFlowRepositoryPort;
+import com.fivucsas.identity.application.port.output.AuditLogPort;
 import com.fivucsas.identity.application.port.output.AuthorTrialStorePort;
 import com.fivucsas.identity.application.port.output.AuthorTrialStorePort.Attempt;
 import com.fivucsas.identity.application.port.output.AuthorTrialStorePort.Finish;
@@ -67,6 +68,8 @@ public class AuthorTrialService implements AuthorTrialUseCase {
     static final String TRIAL_DIFFICULTY = "easy";
     static final int TRIAL_COUNT = 1;
     static final int EMBEDDING_DIM = 512;
+    static final String EVENT_ENROLL_UNPAIRED = "FACE_EMBEDDING_ENROLL_UNPAIRED";
+    static final String EVENT_IMAGE_REQUIRED = "FACE_IMAGE_REQUIRED";
     private static final Duration BIO_VERSION_TTL = Duration.ofMinutes(10);
 
     private final AuthorTrialStorePort store;
@@ -81,6 +84,7 @@ public class AuthorTrialService implements AuthorTrialUseCase {
     private final PuzzleLayerPolicy puzzleLayerPolicy;
     private final ClientSideEmbeddingPolicy clientSideEmbeddingPolicy;
     private final FaceEmbeddingLivenessPolicy faceEmbeddingLivenessPolicy;
+    private final AuditLogPort auditLogPort;
     private final MfaSessionRepository mfaSessionRepository;
     private final ObjectMapper objectMapper;
     private final AuthorTrialInputSanitizer sanitizer;
@@ -102,6 +106,7 @@ public class AuthorTrialService implements AuthorTrialUseCase {
                               PuzzleLayerPolicy puzzleLayerPolicy,
                               ClientSideEmbeddingPolicy clientSideEmbeddingPolicy,
                               FaceEmbeddingLivenessPolicy faceEmbeddingLivenessPolicy,
+                              AuditLogPort auditLogPort,
                               MfaSessionRepository mfaSessionRepository,
                               ObjectMapper objectMapper) {
         this.store = store;
@@ -116,6 +121,7 @@ public class AuthorTrialService implements AuthorTrialUseCase {
         this.puzzleLayerPolicy = puzzleLayerPolicy;
         this.clientSideEmbeddingPolicy = clientSideEmbeddingPolicy;
         this.faceEmbeddingLivenessPolicy = faceEmbeddingLivenessPolicy;
+        this.auditLogPort = auditLogPort;
         this.mfaSessionRepository = mfaSessionRepository;
         this.objectMapper = objectMapper;
         this.sanitizer = new AuthorTrialInputSanitizer(objectMapper);
@@ -296,6 +302,26 @@ public class AuthorTrialService implements AuthorTrialUseCase {
                     "The bound account is not in the trial tenant");
         }
 
+        // Gap Ü2: the trial enroll path is embedding-only (no image), so it is
+        // subject to FaceEmbeddingLivenessPolicy exactly like the normal
+        // self-service embedding enrollment.
+        FaceEmbeddingLivenessPolicy.Mode livenessMode = faceEmbeddingLivenessPolicy.modeFor(tenant);
+        if (livenessMode == FaceEmbeddingLivenessPolicy.Mode.ENFORCE) {
+            log.info("AUDIT: author-trial embedding enrollment refused, image required — "
+                            + "participant={}, tenant={}, userId={}",
+                    participant.code(), tenant, participant.userId());
+            recordEnrollAudit(participant.userId(), tenant, EVENT_IMAGE_REQUIRED, livenessMode);
+            throw AuthorTrialException.conflict("TRIAL_ENROLL_IMAGE_REQUIRED",
+                    "The face-embedding enrollment was refused; keep the trial tenant's "
+                            + "face-embedding liveness mode at AUDIT/OFF");
+        }
+        if (livenessMode == FaceEmbeddingLivenessPolicy.Mode.AUDIT) {
+            log.warn("AUDIT: author-trial embedding enrolled without liveness evidence — "
+                            + "participant={}, tenant={}, userId={}",
+                    participant.code(), tenant, participant.userId());
+            recordEnrollAudit(participant.userId(), tenant, EVENT_ENROLL_UNPAIRED, livenessMode);
+        }
+
         Map<String, Object> response;
         try {
             response = biometricService.enrollEmbedding(tenant.toString(), participant.userId(), embedding);
@@ -353,6 +379,18 @@ public class AuthorTrialService implements AuthorTrialUseCase {
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    private void recordEnrollAudit(UUID userId, UUID tenant, String eventType,
+                                   FaceEmbeddingLivenessPolicy.Mode mode) {
+        try {
+            auditLogPort.logSecurityEvent(userId.toString(), eventType, null,
+                    "tenantId=" + tenant + ", mode=" + mode.name().toLowerCase(Locale.ROOT)
+                            + ", participantEnrollment=author_trial");
+        } catch (RuntimeException e) {
+            log.warn("Failed to write {} audit event for userId={}: {}",
+                    eventType, userId, e.getMessage());
+        }
+    }
 
     private UUID requireTenant() {
         return guard.trialTenantId()
