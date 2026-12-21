@@ -22,6 +22,16 @@ import static org.assertj.core.api.Assertions.assertThat;
  * relies on must exist in the snapshot. The snapshot is refreshed by hand from
  * biometric-processor main; when its schema changes and the adapter does not,
  * this test fails.</p>
+ *
+ * <p><b>Source commit:</b> biometric-processor main at
+ * {@code ee0ddc785dd5e6ad6db94c7a999ac3a939c5b432} (2026-12-07).</p>
+ *
+ * <p><b>Exact refresh command</b> (run from a clean biometric-processor
+ * checkout at the source commit, replacing the repository root path):</p>
+ * <pre>
+ * git -C /path/to/biometric-processor checkout ee0ddc785dd5e6ad6db94c7a999ac3a939c5b432
+ * (cd /path/to/biometric-processor &amp;&amp; python -c "import json; from app.main import app; print(json.dumps(app.openapi(), indent=2, sort_keys=True))") &gt; identity-core-api/src/test/resources/contracts/biometric-processor-openapi.json
+ * </pre>
  */
 @DisplayName("BiometricServiceAdapter -> biometric-processor OpenAPI contract")
 class BiometricProcessorContractTest {
