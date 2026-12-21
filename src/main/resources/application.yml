@@ -387,9 +387,9 @@ fivucsas:
 biometric:
   service:
     url: ${BIOMETRIC_SERVICE_URL:http://localhost:8001/api/v1}
-    timeout: ${BIOMETRIC_SERVICE_TIMEOUT:30000}
     connect-timeout-ms: ${BIOMETRIC_SERVICE_CONNECT_TIMEOUT_MS:5000}
-    read-timeout-ms: ${BIOMETRIC_SERVICE_READ_TIMEOUT_MS:8000}
+    interactive-read-timeout-ms: ${BIOMETRIC_SERVICE_INTERACTIVE_READ_TIMEOUT_MS:8000}
+    long-running-read-timeout-ms: ${BIOMETRIC_SERVICE_LONG_RUNNING_READ_TIMEOUT_MS:30000}
     api-key: ${BIOMETRIC_SERVICE_API_KEY:}
     resilience:
       circuit-breaker:

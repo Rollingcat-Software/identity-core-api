@@ -6,11 +6,13 @@ import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
 
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -29,8 +31,15 @@ class BiometricServiceAdapterResilienceTest {
 
     private BiometricServiceAdapter adapterWithDefaults(int window, int minCalls, long waitOpenMs,
                                                         int halfOpenCalls) {
-        return new BiometricServiceAdapter(RestClient.builder(), BIO_URL, "", 1000, 8000,
+        return new BiometricServiceAdapter(RestClient.builder(), BIO_URL, "", 1000, 8000, 30_000,
                 window, minCalls, 50, waitOpenMs, halfOpenCalls, 4, 0);
+    }
+
+    private static void bindClientField(BiometricServiceAdapter adapter, String fieldName,
+                                        RestClient replacement) throws Exception {
+        Field field = BiometricServiceAdapter.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        field.set(adapter, replacement);
     }
 
     private static MockRestServiceServer bindMock(BiometricServiceAdapter adapter) throws Exception {
@@ -39,7 +48,9 @@ class BiometricServiceAdapterResilienceTest {
         RestClient original = (RestClient) field.get(adapter);
         RestClient.Builder builder = original.mutate();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
-        field.set(adapter, builder.build());
+        RestClient mockClient = builder.build();
+        bindClientField(adapter, "restClient", mockClient);
+        bindClientField(adapter, "longRunningRestClient", mockClient);
         return server;
     }
 
@@ -140,7 +151,7 @@ class BiometricServiceAdapterResilienceTest {
         try {
             String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
             BiometricServiceAdapter adapter = new BiometricServiceAdapter(
-                    RestClient.builder(), baseUrl, "", 500, 100,
+                    RestClient.builder(), baseUrl, "", 500, 100, 30_000,
                     10, 1, 50, 30_000, 1, 4, 0);
 
             var first = adapter.checkHealth();
@@ -151,6 +162,78 @@ class BiometricServiceAdapterResilienceTest {
                     .containsEntry("success", false)
                     .containsEntry("error_code", BiometricServiceAdapter.ERROR_CODE_SERVICE_UNAVAILABLE);
             assertThat(requests.get()).isEqualTo(1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("interactive verify calls use the interactive timeout; enrollment calls use the long timeout")
+    void readTimeouts_appliedToTheRightCalls() throws Exception {
+        AtomicInteger requests = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            requests.incrementAndGet();
+            try {
+                Thread.sleep(400);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            byte[] body = "{\"verified\":true,\"success\":true}".getBytes();
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        try {
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            BiometricServiceAdapter adapter = new BiometricServiceAdapter(
+                    RestClient.builder(), baseUrl, "", 500, 100, 1000,
+                    10, 10, 50, 30_000, 1, 4, 0);
+
+            var verify = adapter.verifyEmbedding("tenant", USER_ID, List.of(0.1));
+            assertThat(verify).containsEntry("success", false);
+
+            var enrollEmbedding = adapter.enrollEmbedding("tenant", USER_ID, List.of(0.1));
+            assertThat(enrollEmbedding).containsEntry("success", true);
+
+            MockMultipartFile face = new MockMultipartFile(
+                    "file", "face.jpg", "image/jpeg", "fake".getBytes());
+            var enrollFace = adapter.enrollFace(USER_ID, face, "tenant", null, null, false);
+            assertThat(enrollFace).containsEntry("success", true);
+
+            assertThat(requests.get()).isEqualTo(3);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("BiometricProcessorClient document-scan and video-interview use the long-running timeout")
+    void processorClient_documentScanAndVideoInterview_useLongTimeout() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try {
+                Thread.sleep(400);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            byte[] body = "{\"success\":true}".getBytes();
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        try {
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            BiometricProcessorClient client = new BiometricProcessorClient(
+                    RestClient.builder(), baseUrl, "", 500, 1000);
+
+            assertThat(client.documentScan("ZmFrZQ==")).containsEntry("success", true);
+            assertThat(client.videoInterviewUpload("ZmFrZQ==", "video/mp4"))
+                    .containsEntry("success", true);
         } finally {
             server.stop(0);
         }
