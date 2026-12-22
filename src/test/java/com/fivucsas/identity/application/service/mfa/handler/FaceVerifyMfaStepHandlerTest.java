@@ -695,6 +695,17 @@ class FaceVerifyMfaStepHandlerTest {
             verifyNoInteractions(bio);
         }
 
+        /** A picture leaves exactly one row, except when the rule is OFF. */
+        private void assertRecordedAsPicture(String mode) {
+            if ("OFF".equals(mode)) {
+                verifyNoInteractions(audit);
+            } else {
+                assertThat(recorded()).isEqualTo(new FaceLivenessDecision(TENANT_ID, USER_ID,
+                        Event.FACE_IMAGE_CHECKED, Flow.SIGN_IN, mode, Evidence.PHOTO_CHECK, Outcome.ACCEPTED,
+                        null, "2/2", "10.0.0.9", "ua/1.0"));
+            }
+        }
+
         @ParameterizedTest
         @ValueSource(strings = {"OFF", "AUDIT", "ENFORCE"})
         @DisplayName("image-only payload → identical image path in every mode, recorded unless OFF")
@@ -706,13 +717,7 @@ class FaceVerifyMfaStepHandlerTest {
             assertThat(r.valid()).isTrue();
             verify(bio, times(1)).verifyFace(eq(USER_ID), any());
             verify(bio, never()).verifyEmbedding(any(), any(), any());
-            if ("OFF".equals(mode)) {
-                verifyNoInteractions(audit);
-            } else {
-                assertThat(recorded()).isEqualTo(new FaceLivenessDecision(TENANT_ID, USER_ID,
-                        Event.FACE_IMAGE_CHECKED, Flow.SIGN_IN, mode, Evidence.PHOTO_CHECK, Outcome.ACCEPTED,
-                        null, "2/2", "10.0.0.9", "ua/1.0"));
-            }
+            assertRecordedAsPicture(mode);
         }
 
         @ParameterizedTest
@@ -729,7 +734,7 @@ class FaceVerifyMfaStepHandlerTest {
 
         @ParameterizedTest
         @ValueSource(strings = {"OFF", "AUDIT", "ENFORCE"})
-        @DisplayName("malformed embedding → falls through to the image path in every mode, no audit")
+        @DisplayName("malformed embedding → falls through to the image path in every mode, recorded as a picture")
         void malformedEmbedding_fallsThrough(String mode) {
             imageMatches();
 
@@ -739,7 +744,7 @@ class FaceVerifyMfaStepHandlerTest {
             assertThat(r.valid()).isTrue();
             verify(bio, times(1)).verifyFace(eq(USER_ID), any());
             verify(bio, never()).verifyEmbedding(any(), any(), any());
-            verifyNoInteractions(audit);
+            assertRecordedAsPicture(mode);
         }
 
         @ParameterizedTest
@@ -753,7 +758,7 @@ class FaceVerifyMfaStepHandlerTest {
 
             assertThat(r.valid()).isTrue();
             assertThat(r.isChallenge()).isFalse();
-            verifyNoInteractions(audit);
+            assertRecordedAsPicture(mode);
         }
     }
 }
