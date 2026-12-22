@@ -32,7 +32,20 @@ public interface BiometricDeletionOutboxPort {
      */
     boolean enqueue(UUID userId, Method method);
 
-    /** Pending rows that are due ({@code next_attempt_at} null or &lt;= now) with attempts below the cap. */
+    /**
+     * Records that a revoked enrollment still has a template to delete, because deleting it at
+     * once failed. Unlike {@link #enqueue} it makes an existing order due again: a user who
+     * stays can enroll and revoke more than once, and the completed order of an earlier
+     * revocation says nothing about the template of the latest one.
+     */
+    void enqueueAgain(UUID userId, Method method);
+
+    /**
+     * Pending rows that are due ({@code next_attempt_at} null or &lt;= now) with attempts below
+     * the cap. An order of a user who has enrolled the same method again since waits until that
+     * enrollment ends: the processor keeps one template set per user, so delivering the order
+     * now would delete the new template the user has just asked for.
+     */
     List<PendingDeletion> findDue(Instant now, int maxAttempts, int limit);
 
     /** Marks a row done (bio deleted, or nothing was enrolled). */

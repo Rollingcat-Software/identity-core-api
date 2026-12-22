@@ -1,5 +1,6 @@
 package com.fivucsas.identity.application.service;
 
+import com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort.Method;
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
 import com.fivucsas.identity.application.port.output.NfcCardRepositoryPort;
 import com.fivucsas.identity.application.port.output.UserEnrollmentRepositoryPort;
@@ -19,6 +20,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -36,6 +38,7 @@ class ManageEnrollmentRevokeTest {
     @Mock private BiometricServicePort biometricServicePort;
     @Mock private NfcCardRepositoryPort nfcCardRepository;
     @Mock private WebAuthnCredentialRepositoryPort webAuthnCredentialRepository;
+    @Mock private com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort biometricDeletionOutbox;
 
     @InjectMocks
     private ManageEnrollmentService service;
@@ -405,6 +408,36 @@ class ManageEnrollmentRevokeTest {
         // then
         verify(enrollment).revoke();
         verify(userEnrollmentRepository).save(enrollment);
+        verify(biometricDeletionOutbox).enqueueAgain(userId, Method.FACE);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = AuthMethodType.class, names = {"FACE", "VOICE"})
+    void revoke_WhenTheProcessorAnswersFailure_ShouldQueueTheDeletion(AuthMethodType type) {
+        // The adapter never throws on an outage: it answers success=false.
+        revokeWithDeleteAnswer(type, Map.of("success", false, "error_code", "SERVICE_UNAVAILABLE", "message", "down"));
+
+        verify(biometricDeletionOutbox).enqueueAgain(userId, Method.valueOf(type.name()));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = AuthMethodType.class, names = {"FACE", "VOICE"})
+    void revoke_WhenTheTemplateIsGone_ShouldQueueNothing(AuthMethodType type) {
+        revokeWithDeleteAnswer(type, Map.of("success", true));
+        revokeWithDeleteAnswer(type, Map.of("success", false, "notEnrolled", true));
+
+        verifyNoInteractions(biometricDeletionOutbox);
+    }
+
+    private void revokeWithDeleteAnswer(AuthMethodType type, Map<String, Object> answer) {
+        when(userEnrollmentRepository.findByUserIdAndAuthMethodType(userId, type))
+                .thenReturn(Optional.of(mock(UserEnrollment.class)));
+        if (type == AuthMethodType.FACE) {
+            when(biometricServicePort.deleteFace(userId)).thenReturn(answer);
+        } else {
+            when(biometricServicePort.deleteVoice(userId)).thenReturn(answer);
+        }
+        service.revokeEnrollment(userId, type);
     }
 
     // ── Revoke VOICE: biometric cleanup ─────────────────────────────────

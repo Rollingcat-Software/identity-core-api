@@ -46,6 +46,7 @@ class ManageEnrollmentServiceTest {
     @Mock private WebAuthnCredentialRepositoryPort webAuthnCredentialRepository;
     @Mock private com.fivucsas.identity.application.port.output.UserDeviceRepositoryPort userDeviceRepository;
     @Mock private com.fivucsas.identity.infrastructure.multitenancy.TenantFilterBypass tenantFilterBypass;
+    @Mock private com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort biometricDeletionOutbox;
 
     @InjectMocks
     private ManageEnrollmentService service;
