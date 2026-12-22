@@ -1,6 +1,7 @@
 package com.fivucsas.identity.application.service.handler;
 
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
+import com.fivucsas.identity.application.service.biometric.BiometricVerdict;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
 import com.fivucsas.identity.entity.AuthFlowStep;
 import com.fivucsas.identity.entity.AuthSession;
@@ -56,31 +57,24 @@ public class FaceAuthHandler implements AuthMethodHandler {
             Map<String, Object> result = biometricServicePort.verifyFace(
                     userId, imageFile);
 
-            // Check for spoof detection (anti-spoofing from biometric processor)
-            String errorCode = result.get("error_code") instanceof String ec ? ec : null;
-            if ("SPOOF_DETECTED".equals(errorCode)) {
+            BiometricVerdict verdict = BiometricVerdict.of(result);
+            if (verdict == BiometricVerdict.SPOOF) {
                 log.warn("Spoof detected for user: {}, score: {}",
                         session.getUser().getEmail(), result.get("antispoof_score"));
                 return StepResult.failure("Spoof detected: please use a live face, not a photo or screen");
             }
 
-            // SECURITY (P0-#10): Trust ONLY the bio processor's `verified` field.
-            // The bio processor applies the adaptive aging threshold
-            // (VERIFICATION_THRESHOLD_AGED_*) server-side. A client/handler-side
-            // confidence fallback (e.g., >= 0.7) silently overrides that policy and
-            // is a fail-open vector — see INVESTIGATION_FAILOPEN_2026-05-07.md F3.
-            // If `verified` is missing/null, treat it as a hard reject and log loudly.
-            Object verified = result.get("verified");
-            if (verified == null) {
-                log.error("AUDIT: face verify missing `verified` field — userId={}, rejecting. response keys={}",
-                        userId, result.keySet());
+            if (verdict == BiometricVerdict.NOT_JUDGED) {
+                log.warn("Face not judged, biometric processor unavailable — userId={}", userId);
+                return StepResult.failure("Face verification service unavailable");
+            }
+            if (verdict == BiometricVerdict.NO_VERDICT) {
+                log.error("AUDIT: face verify without a verdict — userId={}, rejecting. response={}",
+                        userId, result == null ? null : result.keySet());
                 return StepResult.failure("Face verification failed");
             }
 
-            boolean isVerified = Boolean.TRUE.equals(verified)
-                    || "true".equalsIgnoreCase(String.valueOf(verified));
-
-            if (isVerified) {
+            if (verdict == BiometricVerdict.VERIFIED) {
                 log.info("Face verification successful for user: {}", session.getUser().getEmail());
                 // Forward the real distance/threshold (when present) so the
                 // SPA can render telemetry without faking sentinels — see

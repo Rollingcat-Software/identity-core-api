@@ -1,6 +1,7 @@
 package com.fivucsas.identity.application.service.handler;
 
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
+import com.fivucsas.identity.application.service.biometric.BiometricVerdict;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
 import com.fivucsas.identity.entity.AuthFlowStep;
 import com.fivucsas.identity.entity.AuthSession;
@@ -39,11 +40,13 @@ public class VoiceAuthHandler implements AuthMethodHandler {
             Map<String, Object> result = biometricServicePort.verifyVoice(
                     session.getUser().getId(), voiceData);
 
-            Object verified = result.get("verified");
-            boolean isVerified = Boolean.TRUE.equals(verified)
-                    || "true".equalsIgnoreCase(String.valueOf(verified));
+            BiometricVerdict verdict = BiometricVerdict.of(result);
+            if (verdict == BiometricVerdict.NOT_JUDGED) {
+                log.warn("Voice not judged, biometric processor unavailable — session: {}", session.getId());
+                return StepResult.failure("Voice verification service unavailable");
+            }
 
-            if (isVerified) {
+            if (verdict == BiometricVerdict.VERIFIED) {
                 log.info("Voice verification successful for user: {}", session.getUser().getEmail());
                 return StepResult.success(Map.of("verified", "true"));
             } else {

@@ -27,6 +27,11 @@ public class BiometricDeletionOutboxAdapter implements BiometricDeletionOutboxPo
     }
 
     @Override
+    public void enqueueAgain(UUID userId, Method method) {
+        repository.insertOrRestart(UUID.randomUUID(), userId, method.name());
+    }
+
+    @Override
     public List<PendingDeletion> findDue(Instant now, int maxAttempts, int limit) {
         return repository.findDue(now, maxAttempts, PageRequest.of(0, limit)).stream()
                 .map(BiometricDeletionOutboxAdapter::toPending)

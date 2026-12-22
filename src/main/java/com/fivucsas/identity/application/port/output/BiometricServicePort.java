@@ -73,20 +73,22 @@ public interface BiometricServicePort {
                                    boolean optimize);
 
     /**
-     * Verifies a user's face against enrolled biometric data.
+     * Checks a user's face as an AUTHENTICATION FACTOR (login step, second factor).
+     *
+     * <p>Kept apart from the self-service check below: a login must not be refused
+     * because other signed-in users' searches or checks fail or take long.</p>
      *
      * @param userId the user ID
      * @param faceImage the face image file to verify
-     * @return Map containing verification response data
-     * @throws com.fivucsas.identity.domain.exception.BiometricVerificationException if verification fails
+     * @return Map containing verification response data; {@code error_code}
+     *         {@link BiometricErrorCode#SERVICE_UNAVAILABLE} means nothing was judged
      */
-    default Map<String, Object> verifyFace(UUID userId, MultipartFile faceImage) {
-        return verifyFace(userId, faceImage, null, null, null);
-    }
+    Map<String, Object> verifyFace(UUID userId, MultipartFile faceImage);
 
     /**
-     * Verifies a user's face with tenant scoping and optional client-side
-     * pre-filter embedding telemetry (D2 log-only).
+     * Self-service face check of a signed-in caller (REST {@code /biometric/verify}),
+     * with tenant scoping and optional client-side pre-filter embedding telemetry
+     * (D2 log-only). Never use it for a login step.
      */
     Map<String, Object> verifyFace(UUID userId,
                                    MultipartFile faceImage,
@@ -151,13 +153,20 @@ public interface BiometricServicePort {
     Map<String, Object> enrollVoice(UUID userId, String voiceData, boolean optimize);
 
     /**
-     * Verifies a user's voice against enrolled biometric data.
+     * Checks a user's voice as an AUTHENTICATION FACTOR (login step, second factor).
      *
      * @param userId the user ID
      * @param voiceData the voice recording data (base64-encoded audio)
-     * @return Map containing verification response data
+     * @return Map containing verification response data; {@code error_code}
+     *         {@link BiometricErrorCode#SERVICE_UNAVAILABLE} means nothing was judged
      */
     Map<String, Object> verifyVoice(UUID userId, String voiceData);
+
+    /**
+     * Self-service voice check of a signed-in caller (REST {@code /biometric/voice/verify});
+     * the same comparison as {@link #verifyVoice}, kept apart from the login checks.
+     */
+    Map<String, Object> checkOwnVoice(UUID userId, String voiceData);
 
     /**
      * Verifies a user's voice from a CLIENT-SIDE precomputed embedding (256-dim

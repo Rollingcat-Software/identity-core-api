@@ -114,7 +114,9 @@ class AttestedPuzzleBindingHandlerTest {
                 Clock.fixed(NOW, ZoneOffset.UTC));
         return new PuzzleVerifyMfaStepHandler(bio, flowsOf(),
                 new ClientSideEmbeddingPolicy(true, ""), guard, new AttestedBindingPolicy(attestedOn, ""),
-                challenges, new AttestedPuzzleBindingVerifier(adapter));
+                challenges, new AttestedPuzzleBindingVerifier(adapter),
+                new com.fivucsas.identity.application.service.transaction.TransactionRunner(
+                        new com.fivucsas.identity.application.service.transaction.TrackingTransactionManager()));
     }
 
     private AuthFlowRepositoryPort flowsCache;

@@ -27,7 +27,8 @@ import java.util.UUID;
  * cannot resurrect a value read before a concurrent increment committed.
  */
 @Repository
-public interface LoginFactorAttemptRepository extends JpaRepository<LoginFactorAttempt, LoginFactorAttemptId> {
+public interface LoginFactorAttemptRepository extends JpaRepository<LoginFactorAttempt, LoginFactorAttemptId>,
+        LoginFactorAttemptRepositoryCustom {
 
     /**
      * Atomically increments this factor's strike counter and, in the SAME
@@ -70,6 +71,68 @@ public interface LoginFactorAttemptRepository extends JpaRepository<LoginFactorA
                          @Param("authMethod") String authMethod,
                          @Param("maxAttempts") int maxAttempts,
                          @Param("lockUntil") Instant lockUntil);
+
+    /**
+     * Atomically reserves ONE verification attempt on this factor before the
+     * factor is checked (identity-core-api review). The reservation is counted
+     * as a strike at once, so a crash or timeout can never hand out a free
+     * guess, and it sets the lock window when the count reaches
+     * {@code maxAttempts}. Returns 1 when the attempt was reserved, 0 when the
+     * factor is already locked (the {@code WHERE} rejects the whole upsert).
+     * A lock that has already elapsed restarts the count at 1. Single statement:
+     * no lost update across parallel sessions and no duplicate-key failure.
+     */
+    @Modifying
+    @Query(value = """
+            INSERT INTO login_factor_attempts
+                (user_id, auth_method, failed_attempts, locked_until, updated_at)
+            VALUES
+                (:userId, :authMethod, 1,
+                 CASE WHEN :maxAttempts <= 1 THEN CAST(:lockUntil AS timestamptz) ELSE NULL END,
+                 now())
+            ON CONFLICT (user_id, auth_method) DO UPDATE SET
+                failed_attempts = CASE
+                    WHEN login_factor_attempts.locked_until <= now() THEN 1
+                    ELSE login_factor_attempts.failed_attempts + 1
+                END,
+                locked_until = CASE
+                    WHEN login_factor_attempts.locked_until <= now()
+                        THEN CASE WHEN :maxAttempts <= 1 THEN CAST(:lockUntil AS timestamptz) ELSE NULL END
+                    WHEN login_factor_attempts.failed_attempts + 1 >= :maxAttempts
+                        THEN CAST(:lockUntil AS timestamptz)
+                    ELSE login_factor_attempts.locked_until
+                END,
+                updated_at = now()
+            WHERE login_factor_attempts.locked_until IS NULL
+               OR login_factor_attempts.locked_until <= now()
+            """, nativeQuery = true)
+    int reserveAttempt(@Param("userId") UUID userId,
+                       @Param("authMethod") String authMethod,
+                       @Param("maxAttempts") int maxAttempts,
+                       @Param("lockUntil") Instant lockUntil);
+
+    /**
+     * Gives a reserved attempt back in a single conditional UPDATE (a proven
+     * success or a technical failure where no guess was judged). Only one
+     * reservation is returned, never a strike recorded by another request, and
+     * a lock armed by this very reservation is cleared when the count drops
+     * below {@code maxAttempts}.
+     */
+    @Modifying
+    @Query(value = """
+            UPDATE login_factor_attempts
+               SET failed_attempts = failed_attempts - 1,
+                   locked_until = CASE
+                       WHEN locked_until IS NOT NULL AND failed_attempts - 1 < :maxAttempts THEN NULL
+                       ELSE locked_until
+                   END,
+                   updated_at = now()
+             WHERE user_id = :userId AND auth_method = :authMethod
+               AND failed_attempts > 0
+            """, nativeQuery = true)
+    int releaseAttempt(@Param("userId") UUID userId,
+                       @Param("authMethod") String authMethod,
+                       @Param("maxAttempts") int maxAttempts);
 
     /**
      * Clears ONE factor's strikes/lock in a single statement. Safe against a

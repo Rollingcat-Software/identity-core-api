@@ -143,6 +143,27 @@ class FaceAuthHandlerTest {
                 .isFalse();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"SERVICE_UNAVAILABLE,Face verification service unavailable",
+            "LIVENESS_FAILED,", "ANTISPOOF_BLOCKED,"})
+    void validate_WhenTheProcessorNamesAnError_ShouldTellAnOutageFromASpoof(String code, String expected) {
+        User user = mock(User.class);
+        when(user.getId()).thenReturn(UUID.randomUUID());
+        org.mockito.Mockito.lenient().when(user.getEmail()).thenReturn("user@test.com");
+        when(session.getUser()).thenReturn(user);
+        when(biometricServicePort.verifyFace(any(), any()))
+                .thenReturn(Map.of("success", false, "error_code", code, "message", "refused"));
+
+        StepResult result = handler.validate(session, step, Map.of("image", "AQID"));
+
+        assertThat(result.isSuccess()).isFalse();
+        if (expected != null) {
+            assertThat(result.error()).isEqualTo(expected);
+        } else {
+            assertThat(result.error()).containsIgnoringCase("spoof");
+        }
+    }
+
     @Test
     void validate_WhenNoImage_ShouldReturnFailure() {
         StepResult result = handler.validate(session, step, Map.of());

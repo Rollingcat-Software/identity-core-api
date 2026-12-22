@@ -2,6 +2,8 @@ package com.fivucsas.identity.application.service;
 
 import com.fivucsas.identity.application.dto.response.EnrollmentResponse;
 import com.fivucsas.identity.application.port.input.ManageEnrollmentUseCase;
+import com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort;
+import com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort.Method;
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
 import com.fivucsas.identity.application.port.output.NfcCardRepositoryPort;
 import com.fivucsas.identity.application.port.output.UserDeviceRepositoryPort;
@@ -27,6 +29,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -45,6 +48,7 @@ public class ManageEnrollmentService implements ManageEnrollmentUseCase {
     private final JpaTenantRepository tenantRepository;
     private final UserTenantPort userTenantPort;
     private final BiometricServicePort biometricServicePort;
+    private final BiometricDeletionOutboxPort biometricDeletionOutbox;
     private final NfcCardRepositoryPort nfcCardRepository;
     private final WebAuthnCredentialRepositoryPort webAuthnCredentialRepository;
     private final UserDeviceRepositoryPort userDeviceRepository;
@@ -424,28 +428,40 @@ public class ManageEnrollmentService implements ManageEnrollmentUseCase {
     }
 
     private void deleteBiometricData(UUID userId, AuthMethodType methodType) {
-        try {
-            switch (methodType) {
-                case FACE -> {
-                    biometricServicePort.deleteFace(userId);
-                    log.info("Biometric data deleted from external service for user: {} method: {}", userId, methodType);
-                }
-                case VOICE -> {
-                    biometricServicePort.deleteVoice(userId);
-                    log.info("Biometric data deleted from external service for user: {} method: {}", userId, methodType);
-                }
-                case FINGERPRINT -> {
-                    // P1.4: server-side fingerprint biometric was a SHA-256 placeholder
-                    // and has been removed. Platform fingerprint is WebAuthn-only —
-                    // credential cleanup happens in cleanupMethodData() above
-                    // (internal-transport WebAuthnCredentials).
-                    log.debug("FINGERPRINT enrollment delete: WebAuthn-only, no external biometric to remove for user: {}", userId);
-                }
-                default -> { /* no-op for non-biometric types */ }
-            }
-        } catch (Exception e) {
-            log.warn("Failed to delete biometric data from external service for user: {} method: {}. " +
-                     "Enrollment revocation will proceed. Error: {}", userId, methodType, e.getMessage());
+        switch (methodType) {
+            case FACE -> deleteTemplate(userId, Method.FACE);
+            case VOICE -> deleteTemplate(userId, Method.VOICE);
+            case FINGERPRINT ->
+                // P1.4: server-side fingerprint biometric was a SHA-256 placeholder
+                // and has been removed. Platform fingerprint is WebAuthn-only —
+                // credential cleanup happens in cleanupMethodData() above
+                // (internal-transport WebAuthnCredentials).
+                log.debug("FINGERPRINT enrollment delete: WebAuthn-only, no external biometric to remove for user: {}", userId);
+            default -> { /* no-op for non-biometric types */ }
         }
+    }
+
+    /**
+     * Deletes the user's template in the biometric-processor. The revocation goes on when that
+     * fails, but the deletion is then still owed: it is written to the deletion outbox in this
+     * transaction and the worker repeats it until the processor confirms.
+     */
+    private void deleteTemplate(UUID userId, Method method) {
+        String failure;
+        try {
+            Map<String, Object> answer = method == Method.FACE
+                    ? biometricServicePort.deleteFace(userId)
+                    : biometricServicePort.deleteVoice(userId);
+            if (BiometricDeletionOutboxWorker.isDeleted(answer)) {
+                log.info("Biometric data deleted from external service for user: {} method: {}", userId, method);
+                return;
+            }
+            failure = answer == null ? "no answer" : String.valueOf(answer.get("message"));
+        } catch (RuntimeException e) {
+            failure = e.getMessage();
+        }
+        biometricDeletionOutbox.enqueueAgain(userId, method);
+        log.warn("Biometric data NOT yet deleted from external service for user: {} method: {}. Enrollment "
+                + "revocation proceeds, the deletion is queued for a retry. Error: {}", userId, method, failure);
     }
 }

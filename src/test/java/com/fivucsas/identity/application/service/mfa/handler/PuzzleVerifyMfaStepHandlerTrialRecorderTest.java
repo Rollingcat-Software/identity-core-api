@@ -76,7 +76,10 @@ class PuzzleVerifyMfaStepHandlerTrialRecorderTest {
 
     private PuzzleVerifyMfaStepHandler handler() {
         return new PuzzleVerifyMfaStepHandler(bio, authFlowRepository, policy, guard,
-                new AttestedBindingPolicy(false, ""), null, null, recorder);
+                new AttestedBindingPolicy(false, ""), null, null,
+                new com.fivucsas.identity.application.service.transaction.TransactionRunner(
+                        new com.fivucsas.identity.application.service.transaction.TrackingTransactionManager()),
+                recorder);
     }
 
     private void stubFlow(boolean binding) {

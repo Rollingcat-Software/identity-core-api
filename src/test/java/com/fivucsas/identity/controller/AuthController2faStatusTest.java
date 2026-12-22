@@ -34,6 +34,8 @@ import com.fivucsas.identity.security.TrustedProxyIpResolver;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.context.annotation.Import;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -154,6 +156,7 @@ class AuthController2faStatusTest {
         when(rateLimitService.allowLoginAttempt(anyString())).thenReturn(true);
         when(rateLimitService.allowRegistrationAttempt(anyString())).thenReturn(true);
         when(rateLimitService.allowMfaStepAttempt(anyString())).thenReturn(true);
+        when(rateLimitService.allowBiometricVerification(anyString())).thenReturn(true);
     }
 
     private static Authentication authFor(String email) {
@@ -297,5 +300,38 @@ class AuthController2faStatusTest {
                         .content(body))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.success").value(false));
+    }
+
+    @Test
+    @DisplayName("POST /auth/2fa/verify-method - FACE during an outage returns 503, not a failed verification")
+    void twoFaVerifyMethod_faceNotJudged_returns503() throws Exception {
+        verifyFace(java.util.Map.of("success", false, "error_code", "SERVICE_UNAVAILABLE", "message", "down"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.errorCode").value("VERIFIER_UNAVAILABLE"));
+
+        verify(auditLogPort).logTwoFactorFailed(any(), eq("FACE"), eq("verifier_unavailable"), any(), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"LIVENESS_FAILED", "ANTISPOOF_BLOCKED"})
+    @DisplayName("POST /auth/2fa/verify-method - a photo instead of a face is audited as a spoof")
+    void twoFaVerifyMethod_spoofedFace_isAuditedAsSpoof(String code) throws Exception {
+        verifyFace(java.util.Map.of("success", false, "error_code", code, "message", "refused"))
+                .andExpect(status().isUnauthorized());
+
+        verify(auditLogPort).logTwoFactorFailed(any(), eq("FACE"), eq("face_spoof_detected"), any(), any());
+    }
+
+    private org.springframework.test.web.servlet.ResultActions verifyFace(java.util.Map<String, Object> answer)
+            throws Exception {
+        User user = userMock(UUID.randomUUID());
+        when(userRepository.findByEmail(TEST_EMAIL)).thenReturn(Optional.of(user));
+        when(biometricService.verifyFace(any(), any())).thenReturn(answer);
+        return mockMvc.perform(post("/api/v1/auth/2fa/verify-method")
+                .with(csrf())
+                .principal(authFor(TEST_EMAIL))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"method\":\"FACE\",\"data\":{\"image\":\"/9j/4AAQ\"}}"));
     }
 }

@@ -94,9 +94,9 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
      * thread never holds more than one connection and never holds one across HTTP:</p>
      * <ol>
      *   <li>first-factor transaction: resolve the user, run the account and tenant
-     *       gates, verify the password, record the login;</li>
-     *   <li>after it ends: its audit rows, and on a wrong password the strike counter
-     *       (own transaction, committed even though the login fails);</li>
+     *       gates, reserve the attempt, verify the password, record the login. It commits
+     *       on a wrong password too, because the reserved attempt is the strike;</li>
+     *   <li>after it ends: its audit rows;</li>
      *   <li>no transaction: the enrollment-health probe (biometric HTTP), whose stale
      *       enrollment revocations run in their own short transaction;</li>
      *   <li>completion transaction: open the MFA session, or mint the tokens;</li>
@@ -109,12 +109,11 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
     public AuthenticationResponse execute(AuthenticateUserCommand command) {
         log.info("AUDIT: Login attempt — email={}, ip={}", command.getEmail(), command.getIpAddress());
 
-        VerifiedFirstFactor firstFactor;
-        try {
-            firstFactor = transactionRunner.inTransaction(effects -> verifyFirstFactor(command, effects));
-        } catch (PasswordRejected rejected) {
-            throw recordRejectedPassword(rejected.userId, command);
+        FirstFactorResult result = transactionRunner.inTransaction(effects -> verifyFirstFactor(command, effects));
+        if (result instanceof RejectedPassword rejected) {
+            throw rejectedPassword(rejected.locked(), command);
         }
+        VerifiedFirstFactor firstFactor = (VerifiedFirstFactor) result;
 
         UUID userId = firstFactor.userId();
         Optional<Map<AuthMethodType, Boolean>> enrollmentHealth = firstFactor.hasLoginFlow()
@@ -135,33 +134,27 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         return response;
     }
 
+    /** What the first-factor transaction ended with. */
+    private sealed interface FirstFactorResult permits VerifiedFirstFactor, RejectedPassword {
+    }
+
     /** Outcome of the first-factor transaction, carried into the completion transaction. */
     private record VerifiedFirstFactor(User user, UUID userId, boolean layer1IsPassword, Set<AuthMethodType> layer1Methods,
-                                       UserResponse userResponse, boolean hasLoginFlow) {
+                                       UserResponse userResponse, boolean hasLoginFlow) implements FirstFactorResult {
     }
 
     /**
-     * Wrong password: rolls the first-factor transaction back (exactly as the former
-     * single transaction did) so the strike counter can be recorded afterwards, in its
-     * own transaction, without a second connection.
+     * Wrong password. A result, not an exception: the attempt was reserved in this transaction
+     * before the password was compared, and the reservation is the strike, so the transaction
+     * must COMMIT. (Thrown out of it, the strike would be rolled back; written afterwards, every
+     * guess sent at the same moment would be compared before the first strike is counted.)
+     *
+     * @param locked whether this attempt locked the PASSWORD factor
      */
-    private static final class PasswordRejected extends RuntimeException {
-        private final UUID userId;
-
-        private PasswordRejected(UUID userId) {
-            super("password rejected", null, false, false);
-            this.userId = userId;
-        }
+    private record RejectedPassword(boolean locked) implements FirstFactorResult {
     }
 
-    private RuntimeException recordRejectedPassword(UUID userId, AuthenticateUserCommand command) {
-        // SECURITY (2026-06-01): the failed attempt is recorded in its OWN committed
-        // transaction (LoginAccountStateGuard) so the strike counter / lock SURVIVES
-        // the failed login (6 wrong passwords used to leave failed_login_attempts=0).
-        // SECURITY (defect K3): the strike is recorded on the PASSWORD factor only,
-        // so it can never reset another factor's counter.
-        boolean justLocked = loginAccountStateGuard.recordFailedAttempt(
-                userId, AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress());
+    private RuntimeException rejectedPassword(boolean justLocked, AuthenticateUserCommand command) {
         log.warn("AUDIT: Login failed: email={}, reason: invalid_password, ip={}",
                 command.getEmail(), command.getIpAddress());
         // P0-#5: when this attempt triggered the lockout, surface AccountLocked
@@ -172,7 +165,7 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         return new InvalidCredentialsException();
     }
 
-    private VerifiedFirstFactor verifyFirstFactor(AuthenticateUserCommand command, DeferredEffects effects) {
+    private FirstFactorResult verifyFirstFactor(AuthenticateUserCommand command, DeferredEffects effects) {
         User user = userRepository.findByEmail(command.getEmail())
             .orElseThrow(InvalidCredentialsException::new);
 
@@ -306,8 +299,21 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
                     resolvedUserId, AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress(), effects);
         }
 
-        if (layer1IsPassword && !passwordEncoder.matches(command.getPassword(), user.getPasswordHash())) {
-            throw new PasswordRejected(resolvedUserId);
+        if (layer1IsPassword) {
+            // SECURITY: reserve the attempt BEFORE the password is compared, as the MFA step
+            // does. The upsert locks the counter row until this transaction ends, so guesses
+            // sent at the same moment are compared one after the other and the sixth is refused
+            // with 423 before its comparison. SECURITY (defect K3): it is the PASSWORD factor's
+            // counter only; a password never touches another factor's strikes.
+            loginAccountStateGuard.reserveAttempt(
+                    resolvedUserId, AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress(), effects);
+            if (!passwordEncoder.matches(command.getPassword(), user.getPasswordHash())) {
+                return new RejectedPassword(loginAccountStateGuard.recordReservedFailure(
+                        resolvedUserId, AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress(), effects));
+            }
+            // Right password: give the reservation back while the row is still locked, so that
+            // parallel correct logins of one account never count as strikes against each other.
+            loginAccountStateGuard.releaseAttempt(resolvedUserId, AuthMethodType.PASSWORD);
         }
 
         // Verified password: record login metadata and clear the PASSWORD factor's
@@ -825,13 +831,17 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
      * an enumeration oracle than the existing password-step gate.
      */
     @Override
-    @Transactional(readOnly = true)
     public void checkTenantEligibility(String email, String clientId) {
         if (email == null || email.isBlank()) {
             return;
         }
-        userRepository.findByEmail(email)
-                .ifPresent(user -> enforceTenantLock(user, clientId, email, null, Runnable::run));
+        // Read-only lookup in a short transaction; a mismatch audit row is written after
+        // it rolled back, so the request never holds two connections (#285).
+        transactionRunner.inTransaction(effects -> {
+            userRepository.findByEmail(email)
+                    .ifPresent(user -> enforceTenantLock(user, clientId, email, null, effects::afterCompletion));
+            return null;
+        });
     }
 
     @Override
@@ -845,42 +855,97 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
                 .orElse(null);
     }
 
+    /**
+     * Identifier-first login (POST /auth/login/begin).
+     *
+     * <p>Not one {@code @Transactional} method, for the same reason as
+     * {@link #execute} (identity-core-api #285): the enrollment-health probe calls the
+     * biometric-processor over HTTP, and the account and tenant gates write
+     * REQUIRES_NEW audit rows. The request runs as a gate transaction (user, account
+     * and tenant gates, default flow), then the probe with no transaction, then a
+     * transaction that opens the MFA session. Gate audit rows are written after the
+     * gate transaction ended. The request runs without open-in-view.</p>
+     */
     @Override
-    @Transactional
     public AuthenticationResponse beginIdentifierLogin(String email, String clientId, String ipAddress, String userAgent) {
+        Optional<BeginGate> gate = transactionRunner.inTransaction(
+                effects -> openBeginGate(email, clientId, ipAddress, effects));
+        if (gate.isEmpty()) {
+            return decoyBeginResponse();
+        }
+        UUID userId = gate.get().user().getId();
+
+        // The steps the user will actually face (step 1 onward). Optional steps the
+        // user can't satisfy are skipped; required ones are dead-end-checked below.
+        Map<AuthMethodType, Boolean> healthStatus = enrollmentHealthService.validateEnrollments(userId);
+
+        return transactionRunner.inTransaction(
+                effects -> openBeginSession(gate.get(), clientId, ipAddress, userAgent, healthStatus, effects));
+    }
+
+    private Optional<AuthFlow> defaultLoginFlowOf(UUID tenantId) {
+        return authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                tenantId, OperationType.APP_LOGIN);
+    }
+
+    /** A user that passed the begin gates, and the tenant whose default login flow it starts. */
+    private record BeginGate(User user, UUID tenantId) {
+    }
+
+    private Optional<BeginGate> openBeginGate(String email, String clientId, String ipAddress,
+                                              DeferredEffects effects) {
         Optional<User> userOpt = (email == null || email.isBlank())
                 ? Optional.empty()
                 : userRepository.findByEmail(email);
         if (userOpt.isEmpty()) {
-            return decoyBeginResponse();
+            return Optional.empty();
         }
         User user = userOpt.get();
 
         // SECURITY (2026-06-01, LOGIC_AUDIT): enforce per-account lockout + account
         // status on the identifier-first path too (previously unchecked here).
-        loginAccountStateGuard.enforceLoginAllowed(user, email, ipAddress);
+        loginAccountStateGuard.enforceLoginAllowed(user, email, ipAddress, effects);
 
-        // Tenant-lock (hosted surface bound to a tenant) — 403 on mismatch, same
+        // Tenant-lock (hosted surface bound to a tenant): 403 on mismatch, same
         // as the password path, so the email step shows "not a {tenant} member".
-        enforceTenantLock(user, clientId, email, ipAddress, Runnable::run);
+        enforceTenantLock(user, clientId, email, ipAddress, effects::afterCompletion);
 
         // Arbitrary-first-factor is part of the config-driven engine. When OFF for
-        // the tenant (or no default flow), there is no password-less entry — return
+        // the tenant (or no default flow), there is no password-less entry: return
         // a decoy so the surface is indistinguishable from an unknown identifier.
-        boolean configDriven = user.getTenant() != null
-                && configDrivenLoginPolicy.isEnabledFor(user.getTenant().getId());
-        Optional<AuthFlow> defaultLoginFlow = !configDriven
+        UUID tenantId = user.getTenant() != null ? user.getTenant().getId() : null;
+        if (tenantId == null || !configDrivenLoginPolicy.isEnabledFor(tenantId)
+                || defaultLoginFlowOf(tenantId).isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(new BeginGate(user, tenantId));
+    }
+
+    private AuthenticationResponse openBeginSession(BeginGate gate, String clientId, String ipAddress,
+                                                    String userAgent, Map<AuthMethodType, Boolean> healthStatus,
+                                                    DeferredEffects effects) {
+        // Re-read in this transaction: the flow's steps are loaded lazily, and the
+        // account/tenant gates must hold on the FRESH row right before the session
+        // is opened (the enrollment probe ran outside any transaction in between).
+        Optional<User> freshUser = (gate.user().getEmail() == null || gate.user().getEmail().isBlank())
                 ? Optional.empty()
-                : authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
-                        user.getTenant().getId(), OperationType.APP_LOGIN);
+                : userRepository.findByEmail(gate.user().getEmail());
+        if (freshUser.isEmpty()) {
+            return decoyBeginResponse();
+        }
+        User user = freshUser.get();
+        loginAccountStateGuard.enforceLoginAllowed(user, user.getEmail(), ipAddress, effects);
+        enforceTenantLock(user, clientId, user.getEmail(), ipAddress, effects::afterCompletion);
+        if (user.getTenant() == null
+                || !configDrivenLoginPolicy.isEnabledFor(user.getTenant().getId())) {
+            return decoyBeginResponse();
+        }
+        Optional<AuthFlow> defaultLoginFlow = defaultLoginFlowOf(gate.tenantId());
         if (defaultLoginFlow.isEmpty()) {
             return decoyBeginResponse();
         }
         AuthFlow flow = defaultLoginFlow.get();
 
-        // The steps the user will actually face (step 1 onward). Optional steps the
-        // user can't satisfy are skipped; required ones are dead-end-checked below.
-        Map<AuthMethodType, Boolean> healthStatus = enrollmentHealthService.validateEnrollments(user.getId());
         List<AuthFlowStep> steps = flow.getSteps().stream()
                 .sorted(Comparator.comparingInt(AuthFlowStep::getStepOrder))
                 .filter(step -> step.getStepOrder() == 1 || step.isRequired()
@@ -905,11 +970,11 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         MfaSession mfaSession = MfaSession.builder()
                 .sessionToken(sessionToken)
                 .userId(user.getId())
-                .tenantId(user.getTenant().getId())
+                .tenantId(gate.tenantId())
                 .flowId(flow.getId())
                 .currentStep(1)               // run the chosen Layer-1 method as step 1
                 .totalSteps(flow.getStepCount())
-                .stepsData("[]")              // nothing satisfied yet — no password pre-credit
+                .stepsData("[]")              // nothing satisfied yet: no password pre-credit
                 .ipAddress(ipAddress)
                 .userAgent(userAgent)
                 .clientId(clientId)
@@ -917,7 +982,7 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
                 .build();
         mfaSessionRepository.save(mfaSession);
 
-        log.info("AUDIT: identifier-first begin — userId={}, layer1Options={}, totalSteps={}, ip={}",
+        log.info("AUDIT: identifier-first begin: userId={}, layer1Options={}, totalSteps={}, ip={}",
                 user.getId(), availableMethods.size(), flow.getStepCount(), ipAddress);
 
         // user=null: no profile is exposed before any factor is proven (the password

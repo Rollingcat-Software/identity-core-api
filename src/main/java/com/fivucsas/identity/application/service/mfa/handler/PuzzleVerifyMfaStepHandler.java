@@ -10,9 +10,11 @@ import com.fivucsas.identity.application.service.ClientSideEmbeddingPolicy;
 import com.fivucsas.identity.application.service.PuzzleStepConfig;
 import com.fivucsas.identity.application.service.attestation.AttestedBindingPayload;
 import com.fivucsas.identity.application.service.attestation.AttestedPuzzleBindingVerifier;
+import com.fivucsas.identity.application.service.biometric.BiometricVerdict;
 import com.fivucsas.identity.application.service.mfa.LivenessEmbeddingDigest;
 import com.fivucsas.identity.application.service.mfa.MfaStepResult;
 import com.fivucsas.identity.application.service.mfa.VerifyMfaStepHandler;
+import com.fivucsas.identity.application.service.transaction.TransactionRunner;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
 import com.fivucsas.identity.entity.AuthFlow;
 import com.fivucsas.identity.entity.AuthFlowStep;
@@ -89,9 +91,11 @@ import java.util.UUID;
  * a missing/blank {@code puzzle_session_id}; a missing server tenant on the MFA
  * session; a bio response missing the {@code verified} field; a
  * {@code verified:false} verdict; a fail-closed error map from the adapter
- * (404 unknown/expired/consumed, other non-2xx, transport error); any
+ * (404 unknown/expired/consumed, other 4xx); any
  * RuntimeException from a bio call; or — when binding is required — a missing /
  * wrong-length embedding or an identity match that is not {@code verified:true}.
+ * An outage of bio (5xx, timeout, breaker open) is no pass either, but it judged
+ * nothing: {@link MfaStepResult#unavailable()}, which costs the user no attempt.
  *
  * <p><b>Puzzle contract v2 binding-frame consistency check (version handshake,
  * fail-closed).</b> When binding is required, the verdict also carries the
@@ -148,6 +152,9 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
     private final AttestedBindingPolicy attestedBindingPolicy;
     private final AttestationChallengePort attestationChallenges;
     private final AttestedPuzzleBindingVerifier attestedVerifier;
+    // Reads the step config in its own short transaction: this handler calls the
+    // biometric-processor, so the orchestrator runs it with no transaction (#285).
+    private final TransactionRunner transactionRunner;
     // Authors-only trial recorder (V90): a no-op for every non-trial tenant/session,
     // and observation-only — it can never change the verification result.
     private final com.fivucsas.identity.application.service.authorTrial.AuthorTrialRecorder
@@ -157,9 +164,10 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
     public PuzzleVerifyMfaStepHandler(BiometricServicePort biometricService,
                                       AuthFlowRepositoryPort authFlowRepository,
                                       ClientSideEmbeddingPolicy clientSideEmbeddingPolicy,
-                                      PuzzleSessionGuardPort puzzleSessionGuard) {
+                                      PuzzleSessionGuardPort puzzleSessionGuard,
+                                      TransactionRunner transactionRunner) {
         this(biometricService, authFlowRepository, clientSideEmbeddingPolicy, puzzleSessionGuard,
-                new AttestedBindingPolicy(false, ""), null, null);
+                new AttestedBindingPolicy(false, ""), null, null, transactionRunner);
     }
 
     /** Wiring without the trial recorder (tests). */
@@ -169,9 +177,10 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
                                       PuzzleSessionGuardPort puzzleSessionGuard,
                                       AttestedBindingPolicy attestedBindingPolicy,
                                       AttestationChallengePort attestationChallenges,
-                                      AttestedPuzzleBindingVerifier attestedVerifier) {
+                                      AttestedPuzzleBindingVerifier attestedVerifier,
+                                      TransactionRunner transactionRunner) {
         this(biometricService, authFlowRepository, clientSideEmbeddingPolicy, puzzleSessionGuard,
-                attestedBindingPolicy, attestationChallenges, attestedVerifier,
+                attestedBindingPolicy, attestationChallenges, attestedVerifier, transactionRunner,
                 com.fivucsas.identity.application.service.authorTrial.AuthorTrialRecorder.NO_OP);
     }
 
@@ -183,6 +192,7 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
                                       AttestedBindingPolicy attestedBindingPolicy,
                                       AttestationChallengePort attestationChallenges,
                                       AttestedPuzzleBindingVerifier attestedVerifier,
+                                      TransactionRunner transactionRunner,
                                       com.fivucsas.identity.application.service.authorTrial.AuthorTrialRecorder
                                               authorTrialRecorder) {
         this.biometricService = biometricService;
@@ -192,6 +202,7 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
         this.attestedBindingPolicy = attestedBindingPolicy;
         this.attestationChallenges = attestationChallenges;
         this.attestedVerifier = attestedVerifier;
+        this.transactionRunner = transactionRunner;
         this.authorTrialRecorder = authorTrialRecorder;
     }
 
@@ -205,6 +216,12 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
     @Override
     public AuthMethodType supports() {
         return AuthMethodType.PUZZLE;
+    }
+
+    /** Fetches the liveness verdict (and the identity match) from the biometric-processor. */
+    @Override
+    public boolean callsRemoteService() {
+        return true;
     }
 
     @Override
@@ -309,7 +326,13 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
             return MfaStepResult.fail();
         }
 
-        if (!isServerVerified(verdict, userId, "verdict")) {
+        BiometricVerdict liveness = readVerdict(verdict, userId, "verdict");
+        if (liveness == BiometricVerdict.NOT_JUDGED) {
+            // Outage: no liveness verdict exists, so the trial row keeps liveness blank.
+            authorTrialRecorder.stepFailed(session.getId(), tenantId, null, null, "verifier_unavailable");
+            return MfaStepResult.unavailable();
+        }
+        if (liveness != BiometricVerdict.VERIFIED) {
             log.warn("AUDIT: PUZZLE step failed — bio verdict not verified, userId={}", userId);
             authorTrialRecorder.stepFailed(session.getId(), tenantId, "fail", null,
                     "liveness_verdict_failed");
@@ -376,7 +399,12 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
         Double identityScore = metric(identityResult, "confidence");
         Double identityDistance = metric(identityResult, "distance");
         Double identityThreshold = metric(identityResult, "threshold");
-        if (!isServerVerified(identityResult, userId, "embedding-match")) {
+        BiometricVerdict identity = readVerdict(identityResult, userId, "embedding-match");
+        if (identity == BiometricVerdict.NOT_JUDGED) {
+            authorTrialRecorder.stepFailed(session.getId(), tenantId, "pass", null, "verifier_unavailable");
+            return MfaStepResult.unavailable();
+        }
+        if (identity != BiometricVerdict.VERIFIED) {
             log.warn("AUDIT: PUZZLE step failed — identity-binding embedding match not verified, userId={}", userId);
             authorTrialRecorder.stepFailed(session.getId(), tenantId, "pass", "fail",
                     "identity_match_failed");
@@ -532,6 +560,10 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
      * gate runs). Parsed by {@link PuzzleStepConfig}, like session create.
      */
     private boolean readAlsoMatchFaceIdentity(MfaSession session) {
+        return transactionRunner.inTransaction(effects -> readAlsoMatchFaceIdentityInTransaction(session));
+    }
+
+    private boolean readAlsoMatchFaceIdentityInTransaction(MfaSession session) {
         AuthFlow flow = authFlowRepository.findById(session.getFlowId()).orElse(null);
         if (flow == null || flow.getSteps() == null) {
             return false;
@@ -550,29 +582,17 @@ public class PuzzleVerifyMfaStepHandler implements VerifyMfaStepHandler {
                 .orElse(false);
     }
 
-    /**
-     * Reads a bio verdict/match map, trusting ONLY the server {@code verified}
-     * field. A null map, a fail-closed adapter error map (carries
-     * {@code success=false} and NO {@code verified} key — 404/non-2xx/transport),
-     * a missing {@code verified} field, or a {@code verified:false} all yield
-     * {@code false}.
-     */
-    private boolean isServerVerified(Map<String, Object> result, UUID userId, String label) {
-        if (result == null) {
-            log.error("AUDIT: PUZZLE {} returned null, userId={}", label, userId);
-            return false;
+    /** Reads one bio answer and logs why a missing verdict is no pass. */
+    private static BiometricVerdict readVerdict(Map<String, Object> answer, UUID userId, String label) {
+        BiometricVerdict verdict = BiometricVerdict.of(answer);
+        if (verdict == BiometricVerdict.NO_VERDICT) {
+            // Includes a refusal of bio (404 unknown/expired/consumed, other 4xx).
+            log.error("AUDIT: PUZZLE {} without a `verified` field — rejecting, userId={}, keys={}",
+                    label, userId, answer == null ? null : answer.keySet());
+        } else if (verdict == BiometricVerdict.NOT_JUDGED) {
+            log.warn("AUDIT: PUZZLE {} not judged, processor unavailable — userId={}", label, userId);
         }
-        Object verifiedClaim = result.get("verified");
-        if (verifiedClaim == null) {
-            // Includes the adapter's fail-closed {success:false, message} error map
-            // (404 unknown/expired/consumed, other non-2xx, transport failure):
-            // no `verified` key ⇒ reject.
-            log.error("AUDIT: PUZZLE {} missing `verified` field — rejecting, userId={}, keys={}",
-                    label, userId, result.keySet());
-            return false;
-        }
-        return Boolean.TRUE.equals(verifiedClaim)
-                || "true".equalsIgnoreCase(String.valueOf(verifiedClaim));
+        return verdict;
     }
 
     // ---- Puzzle contract v2 binding frame (bounds mirror bio's schema) ----

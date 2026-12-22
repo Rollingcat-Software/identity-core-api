@@ -259,9 +259,9 @@ class BiometricServiceAdapterTest {
     }
 
     @Test
-    @DisplayName("verifyNfcChipAuthenticity posts the frozen contract: sod_b64 + numeric data_groups to /api/v1/nfc/verify-authenticity")
+    @DisplayName("verifyNfcChipAuthenticity posts the frozen contract: sod_b64 + numeric data_groups to /nfc/verify-authenticity")
     void verifyNfcChipAuthenticity_postsFrozenContract() {
-        mockServer.expect(requestTo(BIO_URL + "/api/v1/nfc/verify-authenticity"))
+        mockServer.expect(requestTo(BIO_URL + "/nfc/verify-authenticity"))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(req -> {
                     String body = bodyAsString(req);
@@ -288,7 +288,7 @@ class BiometricServiceAdapterTest {
     @Test
     @DisplayName("verifyNfcChipAuthenticity surfaces a 4xx from bio as a fail-closed error map")
     void verifyNfcChipAuthenticity_4xx_failsClosed() {
-        mockServer.expect(requestTo(BIO_URL + "/api/v1/nfc/verify-authenticity"))
+        mockServer.expect(requestTo(BIO_URL + "/nfc/verify-authenticity"))
                 .andExpect(method(HttpMethod.POST))
                 .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators
                         .withStatus(org.springframework.http.HttpStatus.BAD_REQUEST)

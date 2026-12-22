@@ -2,6 +2,89 @@
 
 ## [Unreleased]
 
+### 2026-12-22 - What an answer of the biometric-processor costs, and who it may lock out
+
+- **A spoofed face costs a strike.** The processor refuses a photo with HTTP 400
+  `LIVENESS_FAILED` or 403 `ANTISPOOF_BLOCKED`. The adapter passes the processor's
+  `error_code` on, every 4xx verdict keeps the strike, and the audit reason is `face_spoof_detected` (MFA step, `FaceAuthHandler`, `/auth/2fa/verify-method`).
+- **An outage costs nothing, for every method.** `BiometricVerdict` is the single reading of an
+  answer. Breaker open, lane full, timeout, transport error, 5xx, 408 and 429 are `NOT_JUDGED`:
+  the reservation is given back (FACE, VOICE and PUZZLE alike), the step answers a retryable
+  `VERIFIER_UNAVAILABLE`, `/auth/2fa/verify-method` answers 503 with the same code, and the
+  audit reason is `verifier_unavailable`. Before, an outage locked VOICE and PUZZLE users.
+- **Login has its own breaker.** `BiometricServiceAdapter` has four lanes (`ProcessorLane`: login, interactive,
+  enrollment, status), each with its own breaker and bulkhead; the settings under
+  `biometric.service.resilience` apply to each lane. An empty picture is refused here
+  (`EMPTY_IMAGE`) and never sent, and an HTTP 500 that carries the processor's own error report
+  is about one request and does not count towards the breaker. `BiometricProcessorClient`
+  (document scan, video interview) has timeouts only: no breaker and no bulkhead.
+- `/api/v1/biometric/**` and `/auth/2fa/verify-method` are rate limited per signed-in user
+  (20 a minute; training puzzles use the general API budget; `/biometric/health` is free).
+- **`/auth/login` counts parallel guesses.** The password attempt is reserved before the
+  comparison, in the same transaction, so guesses sent at the same moment share the five
+  attempts.
+- **NFC chip check.** The adapter called `/api/v1/api/v1/nfc/verify-authenticity`, which the
+  processor does not have, so the check always failed. The path is now relative to the base URL
+  like every other call, and the default `BIOMETRIC_SERVICE_URL` of the docker and prod profiles
+  ends in `/api/v1` like the deployed value.
+- Client-computed embeddings must have the right length and finite values between -1000 and 1000
+  (`EmbeddingFormat`), at the MFA step (HTTP 400, no attempt used) and at enrollment.
+- A training puzzle (`verifyPuzzleChallenge`) soft-passes with `VALIDATION_UNAVAILABLE` when the
+  breaker is open, as it already did when the processor was down.
+- Revoking a FACE or VOICE enrollment checks whether the processor deleted the template. If not,
+  the log says so and the deletion goes to the biometric deletion outbox, which repeats it; an
+  order waits while the user has enrolled the same method again.
+- A challenge that could not be delivered is audited as `challenge_not_delivered_*`, no longer as
+  `valid_code_not_applied_*`.
+- `BiometricProcessorContractTest` drives every method of the real adapter against a loopback
+  server and compares what was sent with the OpenAPI snapshot. It used to compare a list in the
+  test with the snapshot and could not see a wrong path.
+
+### 2026-12-21 - MFA step attempt reservation and settlement (security review, #285)
+
+- Every MFA step attempt is reserved atomically in the first transaction, under the
+  session row lock and before any remote call (`login_factor_attempts.reserveAttempt`),
+  so parallel wrong tries cannot share one attempt and a crash or timeout never gives a
+  free guess. Local factors reserve the same way.
+- The reservation is given back on a proven success, on a non-verdict challenge, on an
+  outage of the biometric-processor (nothing was judged, see the entry above), and when a
+  consumed valid code cannot be applied (session moved on, replaced by another
+  user's/tenant's session, expired, cancelled, or the second transaction failed). Those
+  discarded valid-code cases keep no strike, write an audit row and answer a clear
+  retryable error (409 `STEP_ALREADY_PROCESSED` / `STEP_NOT_APPLIED`).
+- The second transaction re-checks that the locked session is the same session and
+  owner the gates ran for, in addition to the step/progress check.
+- An audit write failing after commit (step completed / MFA complete) is logged loudly
+  and no longer turns a finished step into an error. `beginIdentifierLogin` re-runs the
+  account and tenant gates on the fresh user row before opening the MFA session.
+- SMS_OTP remote verification marks the phone verified only after the verified step is
+  applied and committed.
+- Malformed step payloads (wrong JSON type for a field, e.g. a numeric OTP code) are
+  rejected with HTTP 400 before any attempt is reserved, in every method. A handler
+  exception that judged no guess gives the reservation back; a timeout or transport
+  exception thrown by a handler (the SMS provider) keeps it, an outage of the
+  biometric-processor does not (see the entry above). Domain refusals in the second
+  transaction keep their own status (423/403/4xx), and the cached factor-attempt row is refreshed after the native upsert so a 423 and its
+  audit row report the right remaining time and attempt count. `LoginConnectionPoolIT`
+  adds a 20-way parallel wrong-try test against PostgreSQL.
+
+### 2026-12-06 - The MFA step, identifier-first begin and pre-flight keep one connection (#285)
+
+- `POST /auth/mfa/step` (`VerifyMfaStepService.execute`) is no longer one `@Transactional`
+  method. A step runs a transaction that locks the session row and runs the gates; a
+  factor checked by a remote service (`VerifyMfaStepHandler.callsRemoteService`: FACE,
+  VOICE, PUZZLE, SMS) is verified with no transaction and no pooled connection, and a
+  second transaction re-locks the row and applies the verdict only if the session did not
+  move on meanwhile (otherwise HTTP 409 `STEP_ALREADY_PROCESSED`). Audit rows, strikes,
+  the per-factor clears (K3) and the device upsert run after the transaction ended, each
+  on its own single connection; the enrollment probe of the next step runs with none.
+- `POST /auth/login/begin` and `POST /auth/login/preflight` are split the same way;
+  `LoginAccountStateGuard.enforceLoginAllowed` and `enforceFactorAllowed` read inside the
+  caller's transaction and defer their writes. Open-in-view is now off for all four
+  login entry points (`LoginOpenInViewConfig`).
+- `LoginConnectionPoolIT` covers concurrent final, mid-flow and failed FACE steps and
+  concurrent begins with a pool of 2; it needs `RUN_INTEGRATION=true` and a Docker engine
+  that Testcontainers 1.20.4 can reach.
 ### 2026-11-30 - Fail-closed auth-flow lookup + passkey delete without enrollment row (security)
 
 - **Y1 — single-factor downgrade on auth-flow lookup failure.** After the password was verified,

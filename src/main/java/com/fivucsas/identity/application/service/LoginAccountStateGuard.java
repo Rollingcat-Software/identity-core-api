@@ -82,21 +82,28 @@ public class LoginAccountStateGuard {
 
     /**
      * Rejects the login if the account is currently locked (an EXPIRED lock is
-     * auto-cleared) or not ACTIVE. Read-only on the passed entity; the expiry
-     * auto-clear is delegated to a committed helper. Call after the user is
-     * resolved and before any factor is accepted.
+     * auto-cleared) or not ACTIVE. Read-only on the passed entity. Call after the
+     * user is resolved and before any factor is accepted, inside the caller's
+     * transaction.
+     *
+     * <p>Its writes go to {@code effects} and run after the caller's transaction has
+     * ended (identity-core-api #285): the failure audit row ({@code afterCompletion},
+     * so it survives the rollback the exception causes) and the clearing of an
+     * expired lock (its own transaction). Written inline, each needed a second
+     * pooled connection while the caller still held one.</p>
      *
      * @throws AccountLockedException    (HTTP 423) while a lockout is in effect
      * @throws AccountNotActiveException (HTTP 403) when status != ACTIVE
      */
-    public void enforceLoginAllowed(User user, String email, String ipAddress) {
+    public void enforceLoginAllowed(User user, String email, String ipAddress, DeferredEffects effects) {
         if (user.isLocked()) {
             Instant lockedUntil = user.getLockedUntil();
             if (lockedUntil != null && Instant.now().isAfter(lockedUntil)) {
-                clearLock(user.getId()); // lock window elapsed → unlock and proceed
+                UUID userId = user.getId();
+                effects.afterCompletion(() -> clearLock(userId)); // lock window elapsed: unlock and proceed
             } else {
                 log.warn("AUDIT: Login failed — email={}, reason: account_locked, ip={}", email, ipAddress);
-                auditLogPort.logAuthenticationFailed(email, ipAddress, "Account locked");
+                effects.afterCompletion(() -> auditLogPort.logAuthenticationFailed(email, ipAddress, "Account locked"));
                 long remaining = lockedUntil != null
                         ? Math.max(0L, Duration.between(Instant.now(), lockedUntil).getSeconds())
                         : 0L;
@@ -106,23 +113,10 @@ public class LoginAccountStateGuard {
         if (!user.isActive()) {
             String state = user.isSuspended() ? "SUSPENDED" : "INACTIVE";
             log.warn("AUDIT: Login refused — email={}, reason: account_not_active ({}), ip={}", email, state, ipAddress);
-            auditLogPort.logAuthenticationFailed(email, ipAddress, "Account not active: " + state);
+            effects.afterCompletion(() -> auditLogPort.logAuthenticationFailed(email, ipAddress,
+                    "Account not active: " + state));
             throw new AccountNotActiveException();
         }
-    }
-
-    /**
-     * Rejects the attempt when THIS factor is currently locked (defect K3), in a
-     * transaction of its own. An expired per-factor lock is cleared in another
-     * committed transaction once the check has ended.
-     *
-     * @throws AccountLockedException (HTTP 423) while the factor lock is active
-     */
-    public void enforceFactorAllowed(UUID userId, AuthMethodType method, String email, String ipAddress) {
-        transactionRunner.inNewTransaction(effects -> {
-            enforceFactorAllowed(userId, method, email, ipAddress, effects);
-            return null;
-        });
     }
 
     /**
@@ -198,6 +192,82 @@ public class LoginAccountStateGuard {
     }
 
     /**
+     * Reserves ONE verification attempt on this factor atomically inside the
+     * caller's transaction (the MFA step's first transaction, under the session
+     * row lock, before any remote call). The reservation is counted as a strike at
+     * once, so parallel wrong tries cannot all read the old count, and a crash or
+     * timeout can never hand out a free guess. The lock is armed when the count
+     * reaches {@link #MAX_FAILED_ATTEMPTS}.
+     *
+     * <p>A success or a technical failure where no guess was judged gives the
+     * reservation back through {@link #releaseAttempt}; a judged wrong guess keeps
+     * it as its strike ({@link #recordReservedFailure} only audits it).</p>
+     *
+     * @throws AccountLockedException (HTTP 423) when the factor is already locked
+     *                                by a concurrent request
+     */
+    public void reserveAttempt(UUID userId, AuthMethodType method, String email, String ipAddress,
+                               DeferredEffects effects) {
+        int reserved = loginFactorAttemptRepository.reserveAttempt(
+                userId, method.name(), MAX_FAILED_ATTEMPTS, Instant.now().plus(LOCKOUT_DURATION));
+        // The native upsert bypassed the persistence context: refresh this row so
+        // the 423 remaining time and the audit attempt count are never stale.
+        loginFactorAttemptRepository.refreshAttemptCounters(userId, method.name());
+        if (reserved == 1) {
+            return;
+        }
+        long remaining = loginFactorAttemptRepository.findById(LoginFactorAttemptId.of(userId, method.name()))
+                .map(LoginFactorAttempt::remainingLockSeconds)
+                .orElse(LOCKOUT_DURATION.getSeconds());
+        log.warn("AUDIT: Login failed: email={}, reason: factor_locked ({}), ip={}", email, method, ipAddress);
+        effects.afterCompletion(() -> auditLogPort.logAuthenticationFailed(email, ipAddress,
+                "Auth method " + method + " locked"));
+        throw new AccountLockedException(remaining);
+    }
+
+    /**
+     * Gives a reserved attempt back (a proven success or a technical failure
+     * where no guess was judged). Runs in the caller's transaction when one is
+     * open, otherwise in its own short transaction; a plain conditional UPDATE,
+     * so it can never erase a strike recorded by another request.
+     */
+    public void releaseAttempt(UUID userId, AuthMethodType method) {
+        transactionRunner.inTransaction(effects -> {
+            loginFactorAttemptRepository.releaseAttempt(userId, method.name(), MAX_FAILED_ATTEMPTS);
+            loginFactorAttemptRepository.refreshAttemptCounters(userId, method.name());
+            return null;
+        });
+    }
+
+    /**
+     * Confirms a reserved attempt as a judged failure. The strike is already
+     * counted by {@link #reserveAttempt}, so this only reads the current count
+     * for the audit row and reports whether the factor is now locked. Read inside
+     * the caller's transaction; the audit row runs after it ended.
+     */
+    public boolean recordReservedFailure(UUID userId, AuthMethodType method, String email, String ipAddress,
+                                         DeferredEffects effects) {
+        loginFactorAttemptRepository.refreshAttemptCounters(userId, method.name());
+        LoginFactorAttempt attempt = loginFactorAttemptRepository
+                .findById(LoginFactorAttemptId.of(userId, method.name()))
+                .orElse(null);
+        int failedAttempts = attempt == null ? 1 : attempt.getFailedAttempts();
+        boolean justLocked = attempt != null && failedAttempts >= MAX_FAILED_ATTEMPTS
+                && attempt.getLockedUntil() != null;
+        String reason;
+        if (justLocked) {
+            log.warn("AUDIT: Auth factor locked: email={}, method={}, failedAttempts={}, ip={}",
+                    email, method, failedAttempts, ipAddress);
+            reason = "Auth method " + method + " locked after " + MAX_FAILED_ATTEMPTS + " failed attempts";
+        } else {
+            reason = "Invalid credential (method " + method + ", attempt "
+                    + failedAttempts + "/" + MAX_FAILED_ATTEMPTS + ")";
+        }
+        effects.afterCompletion(() -> auditLogPort.logAuthenticationFailed(email, ipAddress, reason));
+        return justLocked;
+    }
+
+    /**
      * Clears the strikes for the ONE factor that just succeeded (own committed
      * tx). Other factors' counters are untouched; that is the K3 fix.
      */
@@ -244,14 +314,20 @@ public class LoginAccountStateGuard {
         log.info("Auth factor auto-unlocked after lockout period: userId={}, method={}", userId, method);
     }
 
-    /** Clears an expired legacy account-level lock (own committed tx). */
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    /**
+     * Clears an expired legacy account-level lock in its own committed transaction.
+     * Runs through the {@link TransactionRunner}, not a {@code @Transactional}
+     * proxy, because {@link #enforceLoginAllowed} calls it on this instance.
+     */
     public void clearLock(UUID userId) {
-        User user = userRepository.findById(userId).orElse(null);
-        if (user != null) {
-            user.resetFailedLoginAttempts();
-            userRepository.save(user);
-            log.info("Account auto-unlocked after lockout period for user: {}", userId);
-        }
+        transactionRunner.inNewTransaction(effects -> {
+            User user = userRepository.findById(userId).orElse(null);
+            if (user != null) {
+                user.resetFailedLoginAttempts();
+                userRepository.save(user);
+                log.info("Account auto-unlocked after lockout period for user: {}", userId);
+            }
+            return null;
+        });
     }
 }

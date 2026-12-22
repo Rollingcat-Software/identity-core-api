@@ -228,6 +228,7 @@ class AuthControllerTest {
         when(rateLimitService.allowRegistrationAttempt(anyString())).thenReturn(true);
         // SEC-P1 #4: /auth/mfa/step now flows through RateLimitInterceptor.
         when(rateLimitService.allowMfaStepAttempt(anyString())).thenReturn(true);
+        when(rateLimitService.allowBiometricVerification(anyString())).thenReturn(true);
     }
 
     // ============== REGISTRATION TESTS ==============

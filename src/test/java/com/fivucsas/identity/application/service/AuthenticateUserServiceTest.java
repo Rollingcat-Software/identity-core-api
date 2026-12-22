@@ -353,11 +353,10 @@ class AuthenticateUserServiceTest {
 
             when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(userOnVerge));
             when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(false);
-            // Strike-counting now lives in LoginAccountStateGuard.recordFailedAttempt
-            // (REQUIRES_NEW so it survives the caller's rollback). It returns true when
-            // THIS failure triggered the lock — that is what makes execute() raise
+            // The guard counts the strike (reserved before the comparison). It returns true
+            // when THIS failure triggered the lock — that is what makes execute() raise
             // AccountLockedException instead of InvalidCredentialsException.
-            when(loginAccountStateGuard.recordFailedAttempt(any(), any(), any(), any())).thenReturn(true);
+            when(loginAccountStateGuard.recordReservedFailure(any(), any(), any(), any(), any())).thenReturn(true);
 
             // When/Then — must surface AccountLockedException, NOT InvalidCredentialsException
             assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
@@ -370,7 +369,7 @@ class AuthenticateUserServiceTest {
                 });
 
             // The guard (not execute()) persists the strike now.
-            verify(loginAccountStateGuard).recordFailedAttempt(any(), any(), any(), any());
+            verify(loginAccountStateGuard).recordReservedFailure(any(), any(), any(), any(), any());
         }
 
         @Test
@@ -962,6 +961,35 @@ class AuthenticateUserServiceTest {
         }
 
         @Test
+        @DisplayName("beginIdentifierLogin: the account gate is checked again before the session is opened")
+        void beginIdentifierLogin_rechecksTheGatesBeforeOpeningTheSession() {
+            UUID tenantId = UUID.randomUUID();
+            User user = tenantUser(tenantId);
+            var emailOtp = method(com.fivucsas.identity.domain.model.auth.AuthMethodType.EMAIL_OTP, false);
+            var loginFlow = flow(tenantId, step(1, emailOtp));
+            when(configDrivenLoginPolicy.isEnabledFor(tenantId)).thenReturn(true);
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    eq(tenantId), eq(com.fivucsas.identity.domain.model.auth.OperationType.APP_LOGIN)))
+                    .thenReturn(Optional.of(loginFlow));
+            when(enrollmentHealthService.validateEnrollments(user.getId())).thenReturn(java.util.Map.of());
+            org.mockito.Mockito.doNothing().doThrow(
+                    new com.fivucsas.identity.domain.exception.AccountLockedException(60L))
+                    .when(loginAccountStateGuard).enforceLoginAllowed(eq(user), eq("test@example.com"),
+                            eq("1.1.1.1"),
+                            any(com.fivucsas.identity.application.service.transaction.DeferredEffects.class));
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> authenticateUserService.beginIdentifierLogin(
+                    "test@example.com", null, "1.1.1.1", "ua"))
+                    .isInstanceOf(com.fivucsas.identity.domain.exception.AccountLockedException.class);
+
+            verify(loginAccountStateGuard, org.mockito.Mockito.times(2)).enforceLoginAllowed(eq(user),
+                    eq("test@example.com"), eq("1.1.1.1"),
+                    any(com.fivucsas.identity.application.service.transaction.DeferredEffects.class));
+            verify(mfaSessionRepository, never()).save(any());
+        }
+
+        @Test
         @DisplayName("beginIdentifierLogin: opens a step-1 session for the configured Layer-1, no password checked")
         void beginIdentifierLogin_opensStepOneSession() {
             UUID tenantId = UUID.randomUUID();
@@ -1160,22 +1188,43 @@ class AuthenticateUserServiceTest {
         // -- Connection use (#285): never two connections, never HTTP inside a transaction --
 
         @Test
-        @DisplayName("execute_WhenPasswordIsWrong_ShouldRecordTheStrikeAfterTheLoginTransactionRolledBack")
-        void execute_WhenPasswordIsWrong_ShouldRecordTheStrikeAfterTheLoginTransactionRolledBack() {
+        @DisplayName("execute_WhenPasswordIsWrong_ShouldReserveBeforeTheComparisonAndCommitTheStrike")
+        void execute_WhenPasswordIsWrong_ShouldReserveBeforeTheComparisonAndCommitTheStrike() {
+            var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
             when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
-            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(false);
-            List<Integer> openWhileRecording = new java.util.ArrayList<>();
-            when(loginAccountStateGuard.recordFailedAttempt(any(), eq(com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD),
-                    any(), any())).thenAnswer(invocation -> {
-                openWhileRecording.add(transactionManager.openTransactions());
+            List<String> order = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                order.add("reserve:" + transactionManager.openTransactions());
+                return null;
+            }).when(loginAccountStateGuard).reserveAttempt(any(), eq(passwordMethod), any(), any(), any());
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenAnswer(invocation -> {
+                order.add("compare:" + transactionManager.openTransactions());
                 return false;
             });
 
             assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
                     .isInstanceOf(InvalidCredentialsException.class);
 
-            assertThat(openWhileRecording).containsExactly(0);
-            assertThat(transactionManager.events()).containsExactly("begin", "rollback");
+            assertThat(order).containsExactly("reserve:1", "compare:1");
+            assertThat(transactionManager.events()).as("the reservation is the strike, it must be committed")
+                    .containsExactly("begin", "commit");
+            verify(loginAccountStateGuard).recordReservedFailure(eq(existingUser.getId()), eq(passwordMethod),
+                    any(), any(), any());
+            verify(loginAccountStateGuard, never()).releaseAttempt(any(), any());
+        }
+
+        @Test
+        @DisplayName("execute_WhenNoAttemptIsLeft_ShouldRefuseWithoutComparingThePassword")
+        void execute_WhenNoAttemptIsLeft_ShouldRefuseWithoutComparingThePassword() {
+            var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
+            org.mockito.Mockito.doThrow(new AccountLockedException(60L)).when(loginAccountStateGuard)
+                    .reserveAttempt(any(), eq(passwordMethod), any(), any(), any());
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(AccountLockedException.class);
+
+            verify(passwordEncoder, never()).matches(any(), any());
         }
 
         @Test
@@ -1229,31 +1278,6 @@ class AuthenticateUserServiceTest {
         }
 
         @Test
-        @DisplayName("execute_WhenPasswordIsWrongAfterAnElapsedLock_ShouldClearTheLockBeforeCountingTheStrike")
-        void execute_WhenPasswordIsWrongAfterAnElapsedLock_ShouldClearTheLockBeforeCountingTheStrike() {
-            var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
-            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
-            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(false);
-            List<String> order = new java.util.ArrayList<>();
-            org.mockito.Mockito.doAnswer(invocation -> {
-                com.fivucsas.identity.application.service.transaction.DeferredEffects effects = invocation.getArgument(4);
-                effects.afterCompletion(() -> order.add("clear:" + transactionManager.openTransactions()));
-                return null;
-            }).when(loginAccountStateGuard).enforceFactorAllowed(any(), eq(passwordMethod), any(), any(), any());
-            when(loginAccountStateGuard.recordFailedAttempt(any(), eq(passwordMethod), any(), any()))
-                    .thenAnswer(invocation -> {
-                        order.add("strike:" + transactionManager.openTransactions());
-                        return false;
-                    });
-
-            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
-                    .isInstanceOf(InvalidCredentialsException.class);
-
-            assertThat(order).containsExactly("clear:0", "strike:0");
-            verify(loginAccountStateGuard, never()).recordFlowCompleted(any());
-        }
-
-        @Test
         @DisplayName("execute_WhenThePasswordFactorIsLocked_ShouldNeitherCheckThePasswordNorCountAStrike")
         void execute_WhenThePasswordFactorIsLocked_ShouldNeitherCheckThePasswordNorCountAStrike() {
             var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
@@ -1265,7 +1289,7 @@ class AuthenticateUserServiceTest {
                     .isInstanceOf(AccountLockedException.class);
 
             verify(passwordEncoder, never()).matches(any(), any());
-            verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any(), any());
+            verify(loginAccountStateGuard, never()).reserveAttempt(any(), any(), any(), any(), any());
             verify(loginAccountStateGuard, never()).recordFlowCompleted(any());
         }
 
@@ -1336,6 +1360,91 @@ class AuthenticateUserServiceTest {
             assertThat(transactionManager.events()).containsExactly("begin", "commit", "begin", "rollback");
             assertThat(openWhileAuditing).containsExactly(0);
             verify(mfaSessionRepository, never()).save(any());
+        }
+
+        @Test
+        @DisplayName("beginIdentifierLogin_WhenTenantHasALoginFlow_ShouldProbeEnrollmentsOutsideAnyTransaction")
+        void beginIdentifierLogin_WhenTenantHasALoginFlow_ShouldProbeEnrollmentsOutsideAnyTransaction() {
+            UUID tenantId = UUID.randomUUID();
+            User user = tenantUser(tenantId);
+            var emailOtp = method(com.fivucsas.identity.domain.model.auth.AuthMethodType.EMAIL_OTP, false);
+            var loginFlow = flow(tenantId, step(1, emailOtp));
+            when(configDrivenLoginPolicy.isEnabledFor(tenantId)).thenReturn(true);
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(authFlowRepository.findByTenantIdAndIsDefaultTrueAndIsActiveTrueAndOperationType(
+                    eq(tenantId), eq(com.fivucsas.identity.domain.model.auth.OperationType.APP_LOGIN)))
+                    .thenReturn(Optional.of(loginFlow));
+            List<String> calls = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                calls.add("accountGate:" + transactionManager.openTransactions());
+                return null;
+            }).when(loginAccountStateGuard).enforceLoginAllowed(eq(user), eq("test@example.com"), eq("1.1.1.1"),
+                    any(com.fivucsas.identity.application.service.transaction.DeferredEffects.class));
+            when(enrollmentHealthService.validateEnrollments(user.getId())).thenAnswer(invocation -> {
+                calls.add("probe:" + transactionManager.openTransactions());
+                return java.util.Map.of();
+            });
+            when(mfaSessionRepository.save(any())).thenAnswer(invocation -> {
+                calls.add("session:" + transactionManager.openTransactions());
+                return invocation.getArgument(0);
+            });
+
+            AuthenticationResponse response = authenticateUserService.beginIdentifierLogin(
+                    "test@example.com", null, "1.1.1.1", "ua");
+
+            assertThat(response.isMfaRequired()).isTrue();
+            assertThat(calls).containsExactly("accountGate:1", "probe:0", "accountGate:1", "session:1");
+            assertThat(transactionManager.events()).containsExactly("begin", "commit", "begin", "commit");
+        }
+
+        @Test
+        @DisplayName("beginIdentifierLogin_WhenTenantMismatches_ShouldAuditAfterTheTransactionRolledBack")
+        void beginIdentifierLogin_WhenTenantMismatches_ShouldAuditAfterTheTransactionRolledBack() {
+            User user = tenantUser(UUID.randomUUID());
+            OAuth2Client otherTenantClient = OAuth2Client.builder().clientId("other-client").clientName("Other")
+                    .tenant(Tenant.builder().id(UUID.randomUUID()).name("Other").status(TenantStatus.ACTIVE).build())
+                    .build();
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(oAuth2ClientRepository.findByClientId("other-client")).thenReturn(Optional.of(otherTenantClient));
+            List<Integer> openWhileAuditing = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                openWhileAuditing.add(transactionManager.openTransactions());
+                return null;
+            }).when(auditLogPort).logAuthenticationFailed(any(), any(), any());
+
+            assertThatThrownBy(() -> authenticateUserService.beginIdentifierLogin(
+                    "test@example.com", "other-client", "1.1.1.1", "ua"))
+                    .isInstanceOf(TenantMismatchException.class);
+
+            assertThat(openWhileAuditing).containsExactly(0);
+            assertThat(transactionManager.events()).containsExactly("begin", "rollback");
+            verify(auditLogPort).logAuthenticationFailed("test@example.com", "1.1.1.1",
+                    "Tenant mismatch for OAuth client other-client");
+            verify(enrollmentHealthService, never()).validateEnrollments(any());
+        }
+
+        @Test
+        @DisplayName("checkTenantEligibility_WhenTenantMismatches_ShouldAuditAfterTheTransactionRolledBack")
+        void checkTenantEligibility_WhenTenantMismatches_ShouldAuditAfterTheTransactionRolledBack() {
+            User user = tenantUser(UUID.randomUUID());
+            OAuth2Client otherTenantClient = OAuth2Client.builder().clientId("other-client").clientName("Other")
+                    .tenant(Tenant.builder().id(UUID.randomUUID()).name("Other").status(TenantStatus.ACTIVE).build())
+                    .build();
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(user));
+            when(oAuth2ClientRepository.findByClientId("other-client")).thenReturn(Optional.of(otherTenantClient));
+            List<Integer> openWhileAuditing = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                openWhileAuditing.add(transactionManager.openTransactions());
+                return null;
+            }).when(auditLogPort).logAuthenticationFailed(any(), any(), any());
+
+            assertThatThrownBy(() -> authenticateUserService.checkTenantEligibility("test@example.com", "other-client"))
+                    .isInstanceOf(TenantMismatchException.class);
+
+            assertThat(openWhileAuditing).containsExactly(0);
+            assertThat(transactionManager.events()).containsExactly("begin", "rollback");
+            verify(auditLogPort).logAuthenticationFailed("test@example.com", null,
+                    "Tenant mismatch for OAuth client other-client");
         }
 
         @Test

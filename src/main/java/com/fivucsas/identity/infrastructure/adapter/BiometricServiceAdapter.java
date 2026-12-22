@@ -1,5 +1,6 @@
 package com.fivucsas.identity.infrastructure.adapter;
 
+import com.fivucsas.identity.application.port.output.BiometricErrorCode;
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -52,13 +53,22 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     private final RestClient longRunningRestClient;
     private final String biometricServiceUrl;
 
-    /** Stable error code returned when the breaker is open or the bulkhead is full. */
-    public static final String ERROR_CODE_SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE";
+    /** Stable error code of every answer in which the processor judged nothing. */
+    public static final String ERROR_CODE_SERVICE_UNAVAILABLE = BiometricErrorCode.SERVICE_UNAVAILABLE;
 
     private static final String UNAVAILABLE_MESSAGE = "Biometric service temporarily unavailable";
 
-    private final CircuitBreaker circuitBreaker;
-    private final Bulkhead bulkhead;
+    // One breaker and one bulkhead per kind of work. A single pair for every call let any
+    // signed-in user stop the face login of all tenants with a few searches that fail or
+    // take long. LOGIN carries only what a login step needs: the check of a factor, the
+    // puzzle session of a login and the enrollment probe of the next step.
+    private final ProcessorLane login;
+    /** Search, self-service checks, training puzzles, document chips: any signed-in user. */
+    private final ProcessorLane interactive;
+    /** Template writes and deletions, with the long read timeout. */
+    private final ProcessorLane enrollment;
+    /** Health (an anonymous endpoint reaches it) and the reconciler's export. */
+    private final ProcessorLane status;
 
     public BiometricServiceAdapter(
             RestClient.Builder restClientBuilder,
@@ -87,16 +97,19 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             @Value("${biometric.service.resilience.bulkhead.max-wait-duration-ms:0}") long bulkheadMaxWaitMs) {
 
         this.biometricServiceUrl = biometricServiceUrl;
-        this.circuitBreaker = new CircuitBreaker(cbSlidingWindowSize, cbMinimumNumberOfCalls,
-                cbFailureRateThreshold, cbWaitOpenMs, cbHalfOpenCalls);
-        this.bulkhead = new Bulkhead(bulkheadMaxConcurrent, bulkheadMaxWaitMs);
+        ProcessorLane.Settings lane = new ProcessorLane.Settings(cbSlidingWindowSize, cbMinimumNumberOfCalls,
+                cbFailureRateThreshold, cbWaitOpenMs, cbHalfOpenCalls, bulkheadMaxConcurrent, bulkheadMaxWaitMs);
+        this.login = new ProcessorLane("login", lane);
+        this.interactive = new ProcessorLane("interactive", lane);
+        this.enrollment = new ProcessorLane("enrollment", lane);
+        this.status = new ProcessorLane("status", lane);
 
         this.restClient = buildClient(restClientBuilder, biometricServiceUrl, apiKey,
                 connectTimeout, readTimeout);
         this.longRunningRestClient = buildClient(restClientBuilder, biometricServiceUrl, apiKey,
                 connectTimeout, longRunningReadTimeout);
         log.info("BiometricServiceAdapter configured with connectTimeout={}ms, interactiveReadTimeout={}ms, "
-                        + "longRunningReadTimeout={}ms, bulkheadMaxConcurrent={}, circuitBreakerMinCalls={}, "
+                        + "longRunningReadTimeout={}ms, bulkheadMaxConcurrentPerLane={}, circuitBreakerMinCalls={}, "
                         + "circuitBreakerWaitOpenMs={}",
                 connectTimeout, readTimeout, longRunningReadTimeout, bulkheadMaxConcurrent,
                 cbMinimumNumberOfCalls, cbWaitOpenMs);
@@ -123,7 +136,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     public Map<String, Object> checkHealth() {
         log.debug("Checking biometric service health");
         try {
-            Map<String, Object> response = execute(() -> restClient.get()
+            Map<String, Object> response = status.execute(() -> restClient.get()
                     .uri("/health")
                     .retrieve()
                     .body(MAP_TYPE));
@@ -131,10 +144,10 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             return response;
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for health check: {}", e.getMessage());
-            return errorResponse("Biometric service unavailable");
+            return failureResponse(e, "Biometric service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for health check: {}", e.getMessage());
-            return errorResponse("Biometric service health check failed");
+            return failureResponse(e, "Biometric service health check failed");
         }
     }
 
@@ -145,6 +158,9 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                                           String clientEmbedding,
                                           String clientEmbeddings,
                                           boolean optimize) {
+        if (isEmpty(faceImage)) {
+            return emptyImageResponse();
+        }
         log.info("Calling biometric service to enroll face for user: {} (tenant: {}, optimize: {})",
                 userId, tenantId, optimize);
         try {
@@ -161,17 +177,22 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             return response;
         } catch (HttpClientErrorException e) {
             log.warn("Biometric service client error for enrollment: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Enrollment rejected: " + e.getResponseBodyAsString());
+            return failureResponse(e, "Enrollment rejected: " + e.getResponseBodyAsString());
         } catch (HttpServerErrorException e) {
             log.error("Biometric service server error for enrollment: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Biometric service error, please retry");
+            return failureResponse(e, "Biometric service error, please retry");
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for enrollment: {}", e.getMessage());
-            return errorResponse("Biometric service unavailable");
+            return failureResponse(e, "Biometric service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service communication error for enrollment: {}", e.getMessage());
-            return errorResponse("Biometric service communication error");
+            return failureResponse(e, "Biometric service communication error");
         }
+    }
+
+    @Override
+    public Map<String, Object> verifyFace(UUID userId, MultipartFile faceImage) {
+        return verifyFace(login, userId, faceImage, null, null, null);
     }
 
     @Override
@@ -180,6 +201,18 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                                           String tenantId,
                                           String clientEmbedding,
                                           String clientEmbeddings) {
+        return verifyFace(interactive, userId, faceImage, tenantId, clientEmbedding, clientEmbeddings);
+    }
+
+    private Map<String, Object> verifyFace(ProcessorLane lane,
+                                           UUID userId,
+                                           MultipartFile faceImage,
+                                           String tenantId,
+                                           String clientEmbedding,
+                                           String clientEmbeddings) {
+        if (isEmpty(faceImage)) {
+            return emptyImageResponse();
+        }
         log.info("Calling biometric service to verify face for user: {} (tenant: {})", userId, tenantId);
         try {
             MultipartBodyBuilder bodyBuilder = new MultipartBodyBuilder();
@@ -187,21 +220,21 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             bodyBuilder.part("user_id", userId.toString());
             addOptionalTenantAndEmbeddingParts(bodyBuilder, tenantId, clientEmbedding, clientEmbeddings);
 
-            Map<String, Object> response = postMultipart("/verify", bodyBuilder.build());
+            Map<String, Object> response = postMultipart(lane, "/verify", bodyBuilder.build());
             log.info("Biometric verification response received for user: {}", userId);
             return response;
         } catch (HttpClientErrorException e) {
             log.warn("Biometric service client error for verification: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Verification rejected: " + e.getResponseBodyAsString());
+            return failureResponse(e, "Verification rejected: " + e.getResponseBodyAsString());
         } catch (HttpServerErrorException e) {
             log.error("Biometric service server error for verification: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Biometric service error, please retry");
+            return failureResponse(e, "Biometric service error, please retry");
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for verification: {}", e.getMessage());
-            return errorResponse("Biometric service unavailable");
+            return failureResponse(e, "Biometric service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service communication error for verification: {}", e.getMessage());
-            return errorResponse("Biometric service communication error");
+            return failureResponse(e, "Biometric service communication error");
         }
     }
 
@@ -209,22 +242,22 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     public Map<String, Object> verifyEmbedding(String tenantId, UUID userId, List<Double> embedding) {
         log.info("Calling biometric service to verify embedding for user: {} (tenant: {})", userId, tenantId);
         try {
-            Map<String, Object> response = postJsonObject("/verify-embedding",
+            Map<String, Object> response = postJsonObject(login, "/verify-embedding",
                     embeddingBody(tenantId, userId, embedding));
             log.info("Biometric embedding verification response received for user: {}", userId);
             return response;
         } catch (HttpClientErrorException e) {
             log.warn("Biometric service client error for embedding verification: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Verification rejected: " + e.getResponseBodyAsString());
+            return failureResponse(e, "Verification rejected: " + e.getResponseBodyAsString());
         } catch (HttpServerErrorException e) {
             log.error("Biometric service server error for embedding verification: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Biometric service error, please retry");
+            return failureResponse(e, "Biometric service error, please retry");
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for embedding verification: {}", e.getMessage());
-            return errorResponse("Biometric service unavailable");
+            return failureResponse(e, "Biometric service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service communication error for embedding verification: {}", e.getMessage());
-            return errorResponse("Biometric service communication error");
+            return failureResponse(e, "Biometric service communication error");
         }
     }
 
@@ -238,16 +271,16 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             return response;
         } catch (HttpClientErrorException e) {
             log.warn("Biometric service client error for embedding enrollment: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Enrollment rejected: " + e.getResponseBodyAsString());
+            return failureResponse(e, "Enrollment rejected: " + e.getResponseBodyAsString());
         } catch (HttpServerErrorException e) {
             log.error("Biometric service server error for embedding enrollment: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Biometric service error, please retry");
+            return failureResponse(e, "Biometric service error, please retry");
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for embedding enrollment: {}", e.getMessage());
-            return errorResponse("Biometric service unavailable");
+            return failureResponse(e, "Biometric service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service communication error for embedding enrollment: {}", e.getMessage());
-            return errorResponse("Biometric service communication error");
+            return failureResponse(e, "Biometric service communication error");
         }
     }
 
@@ -286,27 +319,36 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             return response;
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for voice enrollment: {}", e.getMessage());
-            return errorResponse("Voice enrollment service unavailable");
+            return failureResponse(e, "Voice enrollment service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for voice enrollment: {}", e.getMessage());
-            return errorResponse("Voice enrollment service error");
+            return failureResponse(e, "Voice enrollment service error");
         }
     }
 
     @Override
     public Map<String, Object> verifyVoice(UUID userId, String voiceData) {
+        return verifyVoice(login, userId, voiceData);
+    }
+
+    @Override
+    public Map<String, Object> checkOwnVoice(UUID userId, String voiceData) {
+        return verifyVoice(interactive, userId, voiceData);
+    }
+
+    private Map<String, Object> verifyVoice(ProcessorLane lane, UUID userId, String voiceData) {
         log.info("Calling biometric service to verify voice for user: {}", userId);
         try {
-            Map<String, Object> response = postJson("/voice/verify",
+            Map<String, Object> response = postJson(lane, "/voice/verify",
                     Map.of("user_id", userId.toString(), "voice_data", voiceData));
             log.info("Voice verification response received for user: {}", userId);
             return response;
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for voice verification: {}", e.getMessage());
-            return errorResponse("Voice verification service unavailable");
+            return failureResponse(e, "Voice verification service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for voice verification: {}", e.getMessage());
-            return errorResponse("Voice verification service error");
+            return failureResponse(e, "Voice verification service error");
         }
     }
 
@@ -314,22 +356,22 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     public Map<String, Object> verifyVoiceEmbedding(String tenantId, UUID userId, List<Double> embedding) {
         log.info("Calling biometric service to verify voice embedding for user: {} (tenant: {})", userId, tenantId);
         try {
-            Map<String, Object> response = postJsonObject("/voice/verify-embedding",
+            Map<String, Object> response = postJsonObject(login, "/voice/verify-embedding",
                     embeddingBody(tenantId, userId, embedding));
             log.info("Voice embedding verification response received for user: {}", userId);
             return response;
         } catch (HttpClientErrorException e) {
             log.warn("Biometric service client error for voice embedding verification: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Verification rejected: " + e.getResponseBodyAsString());
+            return failureResponse(e, "Verification rejected: " + e.getResponseBodyAsString());
         } catch (HttpServerErrorException e) {
             log.error("Biometric service server error for voice embedding verification: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Biometric service error, please retry");
+            return failureResponse(e, "Biometric service error, please retry");
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for voice embedding verification: {}", e.getMessage());
-            return errorResponse("Voice verification service unavailable");
+            return failureResponse(e, "Voice verification service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service communication error for voice embedding verification: {}", e.getMessage());
-            return errorResponse("Voice verification service error");
+            return failureResponse(e, "Voice verification service error");
         }
     }
 
@@ -347,16 +389,16 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             return response;
         } catch (HttpClientErrorException e) {
             log.warn("Biometric service client error for voice embedding enrollment: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Enrollment rejected: " + e.getResponseBodyAsString());
+            return failureResponse(e, "Enrollment rejected: " + e.getResponseBodyAsString());
         } catch (HttpServerErrorException e) {
             log.error("Biometric service server error for voice embedding enrollment: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Biometric service error, please retry");
+            return failureResponse(e, "Biometric service error, please retry");
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for voice embedding enrollment: {}", e.getMessage());
-            return errorResponse("Voice enrollment service unavailable");
+            return failureResponse(e, "Voice enrollment service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service communication error for voice embedding enrollment: {}", e.getMessage());
-            return errorResponse("Voice enrollment service error");
+            return failureResponse(e, "Voice enrollment service error");
         }
     }
 
@@ -374,10 +416,10 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                     "message", "No face enrollment found");
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for face deletion: {}", e.getMessage());
-            return errorResponse("Face deletion service unavailable");
+            return failureResponse(e, "Face deletion service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for face deletion: {}", e.getMessage());
-            return errorResponse("Face deletion service error");
+            return failureResponse(e, "Face deletion service error");
         }
     }
 
@@ -395,10 +437,10 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                     "message", "No voice enrollment found");
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for voice deletion: {}", e.getMessage());
-            return errorResponse("Voice deletion service unavailable");
+            return failureResponse(e, "Voice deletion service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for voice deletion: {}", e.getMessage());
-            return errorResponse("Voice deletion service error");
+            return failureResponse(e, "Voice deletion service error");
         }
     }
 
@@ -409,6 +451,9 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                                                String clientEmbedding,
                                                String clientEmbeddings,
                                                boolean optimize) {
+        if (images.stream().anyMatch(BiometricServiceAdapter::isEmpty)) {
+            return emptyImageResponse();
+        }
         log.info("Calling biometric service for multi-image enrollment: userId={}, images={}, tenant={}, optimize={}",
                 userId, images.size(), tenantId, optimize);
         try {
@@ -427,11 +472,11 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             }
             return postMultipartLong("/enroll/multi", bodyBuilder.build());
         } catch (HttpClientErrorException e) {
-            return errorResponse("Multi-enrollment rejected: " + e.getResponseBodyAsString());
+            return failureResponse(e, "Multi-enrollment rejected: " + e.getResponseBodyAsString());
         } catch (ResourceAccessException e) {
-            return errorResponse("Biometric service unavailable");
+            return failureResponse(e, "Biometric service unavailable");
         } catch (RestClientException e) {
-            return errorResponse("Biometric service error");
+            return failureResponse(e, "Biometric service error");
         }
     }
 
@@ -440,22 +485,25 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                                           String tenantId,
                                           String clientEmbedding,
                                           String clientEmbeddings) {
+        if (isEmpty(faceImage)) {
+            return emptyImageResponse();
+        }
         log.info("Calling biometric service to search face (tenant: {})", tenantId);
         try {
             MultipartBodyBuilder bodyBuilder = new MultipartBodyBuilder();
             bodyBuilder.part("file", faceImage.getResource()).contentType(MediaType.IMAGE_JPEG);
             addOptionalTenantAndEmbeddingParts(bodyBuilder, tenantId, clientEmbedding, clientEmbeddings);
 
-            return postMultipart("/search", bodyBuilder.build());
+            return postMultipart(interactive, "/search", bodyBuilder.build());
         } catch (HttpClientErrorException e) {
             log.warn("Biometric service client error for search: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Search rejected: " + e.getResponseBodyAsString());
+            return failureResponse(e, "Search rejected: " + e.getResponseBodyAsString());
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for search: {}", e.getMessage());
-            return errorResponse("Search service unavailable");
+            return failureResponse(e, "Search service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for search: {}", e.getMessage());
-            return errorResponse("Search service error");
+            return failureResponse(e, "Search service error");
         }
     }
 
@@ -523,7 +571,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
      */
     private Boolean enrollmentExistsProbe(String path, String modality, UUID userId) {
         try {
-            Map<String, Object> response = execute(() -> restClient.get()
+            Map<String, Object> response = login.execute(() -> restClient.get()
                     .uri(path)
                     .retrieve()
                     .body(MAP_TYPE));
@@ -584,7 +632,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
      */
     Set<String> exportEnrolledUserIds(String tenantId) {
         String tenant = (tenantId != null && !tenantId.isBlank()) ? tenantId : "default";
-        Map<String, Object> response = execute(() -> restClient.get()
+        Map<String, Object> response = status.execute(() -> restClient.get()
                 .uri(uriBuilder -> uriBuilder.path("/embeddings/export")
                         .queryParam("tenant_id", tenant)
                         .queryParam("include_metadata", false)
@@ -616,20 +664,20 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     public Map<String, Object> searchVoice(String voiceData) {
         log.info("Calling biometric service to search voice");
         try {
-            return postJson("/voice/search", Map.of("voice_data", voiceData));
+            return postJson(interactive, "/voice/search", Map.of("voice_data", voiceData));
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for voice search: {}", e.getMessage());
-            return errorResponse("Voice search service unavailable");
+            return failureResponse(e, "Voice search service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for voice search: {}", e.getMessage());
-            return errorResponse("Voice search service error");
+            return failureResponse(e, "Voice search service error");
         }
     }
 
     @Override
     public Map<String, Object> verifyNfcChipAuthenticity(String sodBase64,
                                                          Map<String, String> dataGroupsBase64) {
-        log.info("Calling biometric service /api/v1/nfc/verify-authenticity ({} data groups)",
+        log.info("Calling biometric service /nfc/verify-authenticity ({} data groups)",
                 dataGroupsBase64 != null ? dataGroupsBase64.size() : 0);
         // Frozen contract (agent-bio PR #131):
         //   { "sod_b64": "<b64 EF.SOD DER>",
@@ -661,19 +709,19 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         }
         body.put("data_groups", dataGroups);
         try {
-            return postJsonObject("/api/v1/nfc/verify-authenticity", body);
+            return postJsonObject(interactive, "/nfc/verify-authenticity", body);
         } catch (HttpClientErrorException e) {
             // Bio rejected the input (malformed SOD/DG, 4xx). Fail-closed: this
             // is an authenticity FAILURE, not an availability problem.
             log.warn("NFC chip-authenticity rejected by biometric service: {} {}",
                     e.getStatusCode(), e.getMessage());
-            return errorResponse("NFC chip authenticity check rejected: " + e.getResponseBodyAsString());
+            return failureResponse(e, "NFC chip authenticity check rejected: " + e.getResponseBodyAsString());
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for NFC chip-authenticity: {}", e.getMessage());
-            return errorResponse("NFC authenticity service unavailable");
+            return failureResponse(e, "NFC authenticity service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for NFC chip-authenticity: {}", e.getMessage());
-            return errorResponse("NFC authenticity service error");
+            return failureResponse(e, "NFC authenticity service error");
         }
     }
 
@@ -686,7 +734,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             if (difficulty != null) requestBody.put("difficulty", difficulty);
             else requestBody.put("difficulty", "standard");
 
-            return execute(() -> restClient.post()
+            return interactive.execute(() -> restClient.post()
                     .uri("/liveness/generate-puzzle")
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(requestBody)
@@ -694,10 +742,10 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                     .body(MAP_TYPE));
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for liveness puzzle: {}", e.getMessage());
-            return errorResponse("Liveness puzzle service unavailable");
+            return failureResponse(e, "Liveness puzzle service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for liveness puzzle: {}", e.getMessage());
-            return errorResponse("Liveness puzzle service error");
+            return failureResponse(e, "Liveness puzzle service error");
         }
     }
 
@@ -719,7 +767,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             requestBody.put("results", java.util.Collections.emptyList());
             requestBody.put("spot_frames", spotFrames);
 
-            return execute(() -> restClient.post()
+            return interactive.execute(() -> restClient.post()
                     .uri("/liveness/verify")
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(requestBody)
@@ -727,13 +775,13 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                     .body(MAP_TYPE));
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for liveness verification: {}", e.getMessage());
-            return errorResponse("Liveness verification service unavailable");
+            return failureResponse(e, "Liveness verification service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for liveness verification: {}", e.getMessage());
-            return errorResponse("Liveness verification service error");
+            return failureResponse(e, "Liveness verification service error");
         } catch (java.io.IOException e) {
             log.error("Failed to read frame data for liveness verification: {}", e.getMessage());
-            return errorResponse("Liveness verification frame read error");
+            return response(null, "Liveness verification frame read error");
         }
     }
 
@@ -742,7 +790,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         Object action = request != null ? request.get("action") : null;
         log.debug("Calling biometric service to verify puzzle challenge: action={}", action);
         try {
-            return execute(() -> restClient.post()
+            return interactive.execute(() -> restClient.post()
                     .uri("/liveness/verify-challenge")
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(request)
@@ -764,9 +812,9 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             return puzzleVerdict(false, action, "INVALID_REQUEST",
                     "Challenge submission was rejected as malformed.");
         } catch (RestClientException e) {
-            // Bio unreachable (ResourceAccessException) or 5xx (HttpServerErrorException)
-            // — both subclasses of RestClientException. This is a lightweight training
-            // surface, NOT a security gate (the real liveness gate is enrollment/verify),
+            // Bio unreachable (ResourceAccessException), 5xx (HttpServerErrorException) or
+            // the call refused by our own breaker or bulkhead (CallRefusedException): one
+            // outage, one answer. This is a lightweight training surface, NOT a security gate (the real liveness gate is enrollment/verify),
             // so we soft-pass on infrastructure failure rather than block the user.
             log.error("Biometric service unavailable for puzzle challenge — soft-passing: {}",
                     e.getMessage());
@@ -822,19 +870,19 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             body.put("require_identity_binding", requireIdentityBinding);
         }
         try {
-            return postJsonObject("/liveness/puzzle-session", body);
+            return postJsonObject(login, "/liveness/puzzle-session", body);
         } catch (HttpClientErrorException e) {
             // Bio rejected the request (empty allowed types / bad count → 400/422).
             // Fail-closed: no session_id, so the proxy returns a failure.
             log.warn("Puzzle session create rejected by biometric service: {} {}",
                     e.getStatusCode(), e.getMessage());
-            return errorResponse("Puzzle session create rejected: " + e.getResponseBodyAsString());
+            return failureResponse(e, "Puzzle session create rejected: " + e.getResponseBodyAsString());
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for puzzle session create: {}", e.getMessage());
-            return errorResponse("Puzzle session service unavailable");
+            return failureResponse(e, "Puzzle session service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for puzzle session create: {}", e.getMessage());
-            return errorResponse("Puzzle session service error");
+            return failureResponse(e, "Puzzle session service error");
         }
     }
 
@@ -849,7 +897,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
         // The body is the client's submission forwarded as-is (per-challenge UX,
         // not the auth gate). 404 = unknown/expired/consumed session.
         try {
-            return postJsonObject(
+            return postJsonObject(login, 
                     "/liveness/puzzle-session/" + sessionId + "/challenge",
                     body != null ? body : Map.of());
         } catch (HttpClientErrorException e) {
@@ -857,13 +905,13 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             // never synthesize a verified verdict for a rejected submission.
             log.warn("Puzzle challenge submit rejected by biometric service: {} {}",
                     e.getStatusCode(), e.getMessage());
-            return errorResponse("Puzzle challenge submit rejected: " + e.getResponseBodyAsString());
+            return failureResponse(e, "Puzzle challenge submit rejected: " + e.getResponseBodyAsString());
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for puzzle challenge submit: {}", e.getMessage());
-            return errorResponse("Puzzle session service unavailable");
+            return failureResponse(e, "Puzzle session service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for puzzle challenge submit: {}", e.getMessage());
-            return errorResponse("Puzzle session service error");
+            return failureResponse(e, "Puzzle session service error");
         }
     }
 
@@ -915,19 +963,19 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             body.put("include_trace_digest", true);
         }
         try {
-            return postJsonObject("/liveness/puzzle-session/" + sessionId + "/verdict", body);
+            return postJsonObject(login, "/liveness/puzzle-session/" + sessionId + "/verdict", body);
         } catch (HttpClientErrorException e) {
             // 404 = unknown/expired session (also single-use already-consumed) —
             // fail-closed: the handler treats the absence of verified:true as a fail.
             log.warn("Puzzle session verdict rejected by biometric service: {} {}",
                     e.getStatusCode(), e.getMessage());
-            return errorResponse("Puzzle session verdict rejected: " + e.getResponseBodyAsString());
+            return failureResponse(e, "Puzzle session verdict rejected: " + e.getResponseBodyAsString());
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for puzzle session verdict: {}", e.getMessage());
-            return errorResponse("Puzzle session service unavailable");
+            return failureResponse(e, "Puzzle session service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service error for puzzle session verdict: {}", e.getMessage());
-            return errorResponse("Puzzle session service error");
+            return failureResponse(e, "Puzzle session service error");
         }
     }
 
@@ -944,14 +992,14 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     }
 
     private Map<String, Object> deleteResourceLong(String path) {
-        return execute(() -> longRunningRestClient.delete()
+        return enrollment.execute(() -> longRunningRestClient.delete()
                 .uri(path)
                 .retrieve()
                 .body(MAP_TYPE));
     }
 
-    private Map<String, Object> postMultipart(String path, MultiValueMap<String, org.springframework.http.HttpEntity<?>> parts) {
-        return execute(() -> restClient.post()
+    private Map<String, Object> postMultipart(ProcessorLane lane, String path, MultiValueMap<String, org.springframework.http.HttpEntity<?>> parts) {
+        return lane.execute(() -> restClient.post()
                 .uri(path)
                 .contentType(MediaType.MULTIPART_FORM_DATA)
                 .body(parts)
@@ -960,7 +1008,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     }
 
     private Map<String, Object> postMultipartLong(String path, MultiValueMap<String, org.springframework.http.HttpEntity<?>> parts) {
-        return execute(() -> longRunningRestClient.post()
+        return enrollment.execute(() -> longRunningRestClient.post()
                 .uri(path)
                 .contentType(MediaType.MULTIPART_FORM_DATA)
                 .body(parts)
@@ -968,8 +1016,8 @@ public class BiometricServiceAdapter implements BiometricServicePort {
                 .body(MAP_TYPE));
     }
 
-    private Map<String, Object> postJson(String path, Map<String, String> body) {
-        return execute(() -> restClient.post()
+    private Map<String, Object> postJson(ProcessorLane lane, String path, Map<String, String> body) {
+        return lane.execute(() -> restClient.post()
                 .uri(path)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(body)
@@ -981,8 +1029,8 @@ public class BiometricServiceAdapter implements BiometricServicePort {
      * JSON POST accepting an arbitrary {@code Map<String, Object>} body (the
      * NFC passive-auth request mixes the SOD with a variable set of DG fields).
      */
-    private Map<String, Object> postJsonObject(String path, Map<String, Object> body) {
-        return execute(() -> restClient.post()
+    private Map<String, Object> postJsonObject(ProcessorLane lane, String path, Map<String, Object> body) {
+        return lane.execute(() -> restClient.post()
                 .uri(path)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(body)
@@ -991,7 +1039,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     }
 
     private Map<String, Object> postJsonObjectLong(String path, Map<String, Object> body) {
-        return execute(() -> longRunningRestClient.post()
+        return enrollment.execute(() -> longRunningRestClient.post()
                 .uri(path)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(body)
@@ -1000,199 +1048,43 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     }
 
     /**
-     * Runs one outbound biometric-processor call through the bulkhead and the
-     * circuit breaker. A 4xx means the processor answered (healthy) and is not
-     * counted as a failure; timeouts, transport errors and 5xx open the breaker.
-     * The open-breaker / full-bulkhead answer is a stable error map so callers
-     * fail closed without waiting for a dead processor.
+     * The answer for a call that got no usable answer: a refusal of the processor keeps its
+     * own error code, everything in which nothing was judged gets the one stable code.
      */
-    private Map<String, Object> execute(java.util.function.Supplier<Map<String, Object>> call) {
-        if (!circuitBreaker.tryAcquirePermission()) {
-            log.warn("Biometric service circuit breaker is OPEN — refusing call");
-            return unavailableResponse();
+    private static Map<String, Object> failureResponse(RestClientException e, String message) {
+        if (!(e instanceof HttpClientErrorException refusal)) {
+            return response(BiometricErrorCode.SERVICE_UNAVAILABLE,
+                    e instanceof ProcessorLane.CallRefusedException ? UNAVAILABLE_MESSAGE : message);
         }
-        if (!bulkhead.tryAcquire()) {
-            circuitBreaker.onIgnored();
-            log.warn("Biometric service bulkhead is full — refusing call");
-            return unavailableResponse();
-        }
-        try {
-            Map<String, Object> result = call.get();
-            circuitBreaker.onSuccess();
-            return result;
-        } catch (HttpClientErrorException e) {
-            circuitBreaker.onSuccess();
-            throw e;
-        } catch (RuntimeException | Error e) {
-            // Every way out settles the permit: an Error must also count as a
-            // failed probe, otherwise the breaker stays HALF_OPEN with the
-            // permit consumed and never admits another call.
-            circuitBreaker.onFailure();
-            throw e;
-        } finally {
-            bulkhead.release();
-        }
+        return response(refusedBeforeJudging(refusal)
+                ? BiometricErrorCode.SERVICE_UNAVAILABLE : ProcessorError.codeOf(refusal), message);
     }
 
-    private Map<String, Object> unavailableResponse() {
-        return Map.of(
-                "success", false,
-                "error_code", ERROR_CODE_SERVICE_UNAVAILABLE,
-                "message", UNAVAILABLE_MESSAGE);
+    /**
+     * 4xx answers that are no verdict: the processor's rate limit, its request timeout and its
+     * API key check (a wrong key is our own misconfiguration) act before it reads the sample.
+     */
+    private static boolean refusedBeforeJudging(HttpClientErrorException e) {
+        return switch (e.getStatusCode().value()) {
+            case 408, 429 -> true;
+            case 401 -> "UNAUTHORIZED".equals(ProcessorError.codeOf(e));
+            case 403 -> "FORBIDDEN".equals(ProcessorError.codeOf(e));
+            default -> false;
+        };
     }
 
-    private Map<String, Object> errorResponse(String message) {
-        return Map.of("success", false, "message", message);
+    /** Refuses a picture without content here: it cannot be judged, and must not load the processor. */
+    private static Map<String, Object> emptyImageResponse() {
+        return response(BiometricErrorCode.EMPTY_IMAGE, "The picture is empty");
     }
 
-    /** Count-based sliding-window circuit breaker (CLOSED -> OPEN -> HALF_OPEN -> CLOSED). */
-    static final class CircuitBreaker {
-        enum State { CLOSED, OPEN, HALF_OPEN }
-
-        private final boolean[] window;
-        private final int minimumCalls;
-        private final int failureRateThreshold;
-        private final long waitOpenNanos;
-        private final int halfOpenCalls;
-
-        private State state = State.CLOSED;
-        private int cursor;
-        private int callsInWindow;
-        private int failuresInWindow;
-        private long openedAtNanos;
-        private int halfOpenSuccesses;
-        private int halfOpenPermitted;
-
-        CircuitBreaker(int windowSize, int minimumCalls, int failureRateThreshold,
-                       long waitOpenMs, int halfOpenCalls) {
-            this.window = new boolean[Math.max(1, windowSize)];
-            this.minimumCalls = Math.max(1, minimumCalls);
-            this.failureRateThreshold = failureRateThreshold;
-            this.waitOpenNanos = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(0, waitOpenMs));
-            this.halfOpenCalls = Math.max(1, halfOpenCalls);
-        }
-
-        synchronized boolean tryAcquirePermission() {
-            if (state == State.OPEN) {
-                if (System.nanoTime() - openedAtNanos >= waitOpenNanos) {
-                    state = State.HALF_OPEN;
-                    halfOpenSuccesses = 0;
-                    halfOpenPermitted = 0;
-                } else {
-                    return false;
-                }
-            }
-            if (state == State.HALF_OPEN) {
-                // permitted-number-of-calls-in-half-open-state: cap the probes
-                // admitted while the breaker is testing recovery.
-                if (halfOpenPermitted >= halfOpenCalls) {
-                    return false;
-                }
-                halfOpenPermitted++;
-                return true;
-            }
-            return true;
-        }
-
-        synchronized void onIgnored() {
-            // Bulkhead rejection is not a processor failure; do not record it,
-            // but return any half-open probe permit so it is not leaked.
-            if (state == State.HALF_OPEN && halfOpenPermitted > 0) {
-                halfOpenPermitted--;
-            }
-        }
-
-        synchronized void onSuccess() {
-            if (state == State.HALF_OPEN) {
-                if (++halfOpenSuccesses >= halfOpenCalls) {
-                    close();
-                }
-                return;
-            }
-            if (state == State.CLOSED) {
-                record(false);
-            }
-        }
-
-        synchronized void onFailure() {
-            if (state == State.HALF_OPEN) {
-                open();
-                return;
-            }
-            if (state == State.CLOSED) {
-                record(true);
-                if (callsInWindow >= minimumCalls
-                        && failuresInWindow * 100 >= callsInWindow * failureRateThreshold) {
-                    open();
-                }
-            }
-        }
-
-        private void record(boolean failure) {
-            if (callsInWindow < window.length) {
-                callsInWindow++;
-            }
-            if (window[cursor]) {
-                failuresInWindow--;
-            }
-            window[cursor] = failure;
-            if (failure) {
-                failuresInWindow++;
-            }
-            cursor = (cursor + 1) % window.length;
-        }
-
-        private void open() {
-            state = State.OPEN;
-            openedAtNanos = System.nanoTime();
-            java.util.Arrays.fill(window, false);
-            cursor = 0;
-            callsInWindow = 0;
-            failuresInWindow = 0;
-            halfOpenPermitted = 0;
-            log.warn("Biometric service circuit breaker opened");
-        }
-
-        private void close() {
-            state = State.CLOSED;
-            java.util.Arrays.fill(window, false);
-            cursor = 0;
-            callsInWindow = 0;
-            failuresInWindow = 0;
-            halfOpenSuccesses = 0;
-            halfOpenPermitted = 0;
-            log.info("Biometric service circuit breaker closed");
-        }
-
-        synchronized State state() {
-            return state;
-        }
+    private static boolean isEmpty(MultipartFile image) {
+        return image == null || image.isEmpty();
     }
 
-    /** Bounded concurrent outbound calls to the biometric processor. */
-    static final class Bulkhead {
-        private final java.util.concurrent.Semaphore permits;
-        private final long maxWaitMs;
-
-        Bulkhead(int maxConcurrentCalls, long maxWaitMs) {
-            this.permits = new java.util.concurrent.Semaphore(Math.max(1, maxConcurrentCalls), true);
-            this.maxWaitMs = Math.max(0, maxWaitMs);
-        }
-
-        boolean tryAcquire() {
-            try {
-                if (maxWaitMs <= 0) {
-                    return permits.tryAcquire();
-                }
-                return permits.tryAcquire(maxWaitMs, java.util.concurrent.TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return false;
-            }
-        }
-
-        void release() {
-            permits.release();
-        }
+    private static Map<String, Object> response(String errorCode, String message) {
+        return errorCode == null
+                ? Map.of("success", false, "message", message)
+                : Map.of("success", false, "error_code", errorCode, "message", message);
     }
 }

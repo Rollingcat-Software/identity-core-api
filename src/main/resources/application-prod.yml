@@ -270,7 +270,7 @@ fivucsas:
 # IMPORTANT: Configure via environment variables
 biometric:
   service:
-    url: ${BIOMETRIC_SERVICE_URL:http://biometric-processor:8001}
+    url: ${BIOMETRIC_SERVICE_URL:http://biometric-processor:8001/api/v1}
     # Connect+read timeout for the /actuator/health biometric probe (2000 ms default,
     # not routed through the breaker) so a stalled processor cannot block health.
     health-timeout-ms: ${BIOMETRIC_SERVICE_HEALTH_TIMEOUT_MS:2000}

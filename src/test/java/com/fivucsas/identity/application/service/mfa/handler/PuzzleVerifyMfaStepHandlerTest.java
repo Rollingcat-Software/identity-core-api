@@ -95,7 +95,9 @@ class PuzzleVerifyMfaStepHandlerTest {
      */
     private PuzzleVerifyMfaStepHandler newHandler(boolean spaPolicyOn) {
         ClientSideEmbeddingPolicy policy = new ClientSideEmbeddingPolicy(spaPolicyOn, "");
-        return new PuzzleVerifyMfaStepHandler(bio, authFlowRepository, policy, guard);
+        return new PuzzleVerifyMfaStepHandler(bio, authFlowRepository, policy, guard,
+                new com.fivucsas.identity.application.service.transaction.TransactionRunner(
+                        new com.fivucsas.identity.application.service.transaction.TrackingTransactionManager()));
     }
 
     @Test

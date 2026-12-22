@@ -406,7 +406,7 @@ public class BiometricController {
                     .message("voiceData is required").build());
         }
 
-        Map<String, Object> result = biometricServicePort.verifyVoice(userId, voiceData);
+        Map<String, Object> result = biometricServicePort.checkOwnVoice(userId, voiceData);
         boolean verified = Boolean.TRUE.equals(result.get("verified"))
                 || "true".equalsIgnoreCase(String.valueOf(result.get("verified")));
 

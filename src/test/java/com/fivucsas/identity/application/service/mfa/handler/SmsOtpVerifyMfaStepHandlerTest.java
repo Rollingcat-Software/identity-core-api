@@ -76,4 +76,42 @@ class SmsOtpVerifyMfaStepHandlerTest {
         verify(markPhoneVerifiedPort, never()).markPhoneVerified(any());
         verify(otpService, never()).validate(anyString(), anyString());
     }
+
+    @Test
+    void verify_WhenRemoteProviderApproves_ShouldDeferPhoneMarkUntilTheStepIsApplied() {
+        UUID userId = UUID.randomUUID();
+        SmsService verifiable = mock(SmsService.class,
+                withSettings().extraInterfaces(com.fivucsas.identity.infrastructure.sms.VerifiableSmsService.class));
+        when(((com.fivucsas.identity.infrastructure.sms.VerifiableSmsService) verifiable)
+                .verifyCode("+905551112233", "123456")).thenReturn(true);
+        when(user.getPhoneNumber()).thenReturn("+905551112233");
+        when(session.getUserId()).thenReturn(userId);
+        SmsOtpVerifyMfaStepHandler remoteHandler =
+                new SmsOtpVerifyMfaStepHandler(verifiable, otpService, markPhoneVerifiedPort);
+
+        MfaStepResult result = remoteHandler.verify(session, user, Map.of("code", "123456"));
+
+        assertThat(result.valid()).isTrue();
+        assertThat(result.onSuccess()).isNotNull();
+        verify(markPhoneVerifiedPort, never()).markPhoneVerified(any());
+        result.onSuccess().run();
+        verify(markPhoneVerifiedPort).markPhoneVerified(userId);
+    }
+
+    @Test
+    void verify_WhenRemoteProviderRejects_ShouldFailWithNoSuccessHook() {
+        SmsService verifiable = mock(SmsService.class,
+                withSettings().extraInterfaces(com.fivucsas.identity.infrastructure.sms.VerifiableSmsService.class));
+        when(((com.fivucsas.identity.infrastructure.sms.VerifiableSmsService) verifiable)
+                .verifyCode("+905551112233", "000000")).thenReturn(false);
+        when(user.getPhoneNumber()).thenReturn("+905551112233");
+        SmsOtpVerifyMfaStepHandler remoteHandler =
+                new SmsOtpVerifyMfaStepHandler(verifiable, otpService, markPhoneVerifiedPort);
+
+        MfaStepResult result = remoteHandler.verify(session, user, Map.of("code", "000000"));
+
+        assertThat(result.valid()).isFalse();
+        assertThat(result.onSuccess()).isNull();
+        verify(markPhoneVerifiedPort, never()).markPhoneVerified(any());
+    }
 }

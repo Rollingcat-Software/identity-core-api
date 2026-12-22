@@ -5,6 +5,8 @@ import com.fivucsas.identity.application.port.output.AuditLogPort;
 import com.fivucsas.identity.application.port.output.AuthFlowRepositoryPort;
 import com.fivucsas.identity.application.port.output.TokenGenerationPort;
 import com.fivucsas.identity.application.service.EnrollmentHealthService;
+import com.fivucsas.identity.application.service.transaction.DeferredEffects;
+import com.fivucsas.identity.application.service.transaction.TransactionRunner;
 import com.fivucsas.identity.domain.exception.OtpAttemptsExhaustedException;
 import com.fivucsas.identity.domain.exception.UserNotFoundException;
 import com.fivucsas.identity.domain.model.auth.AmrMapping;
@@ -21,7 +23,6 @@ import com.fivucsas.identity.repository.MfaSessionRepository;
 import com.fivucsas.identity.service.RefreshTokenService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Collections;
 import java.util.EnumMap;
@@ -33,6 +34,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Orchestrator for {@code POST /auth/mfa/step}.
@@ -90,6 +92,8 @@ public class VerifyMfaStepService {
     private final com.fivucsas.identity.application.service.LoginAccountStateGuard loginAccountStateGuard;
     // #15 — best-effort login-device upsert on MFA completion (the input port).
     private final com.fivucsas.identity.application.port.input.ManageDeviceUseCase manageDeviceUseCase;
+    // #285: short transactions around the factor check; side effects after them.
+    private final TransactionRunner transactionRunner;
     // Authors-only trial (V90): records the authoritative accept on MFA completion.
     // Observation only; a no-op for every non-trial tenant.
     private final com.fivucsas.identity.application.service.authorTrial.AuthorTrialRecorder
@@ -108,11 +112,12 @@ public class VerifyMfaStepService {
             AvailableMethodsResolver availableMethodsResolver,
             com.fivucsas.identity.application.service.TenantAuthMethodPolicy tenantAuthMethodPolicy,
             com.fivucsas.identity.application.service.LoginAccountStateGuard loginAccountStateGuard,
-            com.fivucsas.identity.application.port.input.ManageDeviceUseCase manageDeviceUseCase) {
+            com.fivucsas.identity.application.port.input.ManageDeviceUseCase manageDeviceUseCase,
+            TransactionRunner transactionRunner) {
         this(handlerBeans, mfaSessionRepository, userRepository, authFlowRepository,
                 enrollmentHealthService, tokenGenerator, refreshTokenService, auditLogPort,
                 availableMethodsResolver, tenantAuthMethodPolicy, loginAccountStateGuard,
-                manageDeviceUseCase,
+                manageDeviceUseCase, transactionRunner,
                 com.fivucsas.identity.application.service.authorTrial.AuthorTrialRecorder.NO_OP);
     }
 
@@ -130,6 +135,7 @@ public class VerifyMfaStepService {
             com.fivucsas.identity.application.service.TenantAuthMethodPolicy tenantAuthMethodPolicy,
             com.fivucsas.identity.application.service.LoginAccountStateGuard loginAccountStateGuard,
             com.fivucsas.identity.application.port.input.ManageDeviceUseCase manageDeviceUseCase,
+            TransactionRunner transactionRunner,
             com.fivucsas.identity.application.service.authorTrial.AuthorTrialRecorder authorTrialRecorder) {
         Map<AuthMethodType, VerifyMfaStepHandler> map = new EnumMap<>(AuthMethodType.class);
         for (VerifyMfaStepHandler h : handlerBeans) {
@@ -152,6 +158,7 @@ public class VerifyMfaStepService {
         this.tenantAuthMethodPolicy = tenantAuthMethodPolicy;
         this.loginAccountStateGuard = loginAccountStateGuard;
         this.manageDeviceUseCase = manageDeviceUseCase;
+        this.transactionRunner = transactionRunner;
         this.authorTrialRecorder = authorTrialRecorder;
     }
 
@@ -163,8 +170,29 @@ public class VerifyMfaStepService {
      * The returned {@link VerifyMfaStepResponse} is rendered to JSON by the
      * controller — this service does NOT produce {@link
      * org.springframework.http.ResponseEntity} so it stays HTTP-agnostic.
+     *
+     * <p>Connection use (identity-core-api #285). Not one {@code @Transactional}
+     * method: that held a pooled connection across the factor check (for FACE /
+     * VOICE / PUZZLE an HTTP call to the biometric-processor) and across the
+     * REQUIRES_NEW strike-counter, audit and device writes, each of which needed a
+     * second connection, so about 20 concurrent steps deadlocked the Hikari pool.
+     * A step now runs as:</p>
+     * <ol>
+     *   <li>step transaction: lock the session row, run the gates and, for a factor
+     *       checked in this service's own stores, verify it and apply the result;</li>
+     *   <li>for a factor checked by a remote service ({@link
+     *       VerifyMfaStepHandler#callsRemoteService()}): the gate transaction ends
+     *       first, the factor is verified with no transaction, and a second step
+     *       transaction locks the row again, re-runs the gates and applies the
+     *       result only if no other request moved the session on meanwhile;</li>
+     *   <li>after the transaction: the audit rows (failure rows also after a
+     *       rollback), the strike counter and the login-device upsert, each on its
+     *       own single connection;</li>
+     *   <li>mid-flow: the enrollment-health probe (biometric HTTP) with no
+     *       transaction, then a short read of the next step.</li>
+     * </ol>
+     * <p>The request runs without open-in-view (see {@code LoginOpenInViewConfig}).</p>
      */
-    @Transactional
     public VerifyMfaStepResponse execute(VerifyMfaStepRequest req) {
         if (req.sessionToken() == null || req.sessionToken().isBlank()) {
             return VerifyMfaStepResponse.badRequest("sessionToken is required");
@@ -173,23 +201,242 @@ public class VerifyMfaStepService {
             return VerifyMfaStepResponse.badRequest("method is required");
         }
 
+        StepAttempt attempt = transactionRunner.inTransaction(effects -> attemptStep(req, null, effects));
+        if (attempt instanceof AwaitingRemoteVerification awaiting) {
+            // No transaction and no pooled connection held while the remote service answers.
+            RemoteVerification verified = new RemoteVerification(awaiting.session(),
+                    HandlerOutcome.of(() -> awaiting.handler().verify(
+                            awaiting.session(), awaiting.user(), awaiting.data())),
+                    awaiting.reserved());
+            try {
+                attempt = transactionRunner.inTransaction(effects -> attemptStep(req, verified, effects));
+            } catch (RuntimeException e) {
+                if (containsInterrupted(e)) {
+                    Thread.currentThread().interrupt();
+                }
+                log.error("AUDIT: MFA step second transaction failed — method: {}, userId={}, ip={}, userAgent={}",
+                        req.method(), awaiting.session().getUserId(), req.clientIp(), req.userAgent(), e);
+                boolean challengeRequest = awaiting.data() != null
+                        && "challenge".equals(awaiting.data().get("action"));
+                boolean noGuessLost = verified.reserved() && !verified.outcome().keepsReservation();
+                if (noGuessLost) {
+                    releaseReservationSafely(awaiting.user().getId(), awaiting.handler().supports(),
+                            "second transaction failed");
+                    auditFailedSafely(awaiting.session().getUserId().toString(), req.method(),
+                            notAppliedReason(verified.outcome().result(), "apply_failed"),
+                            req.clientIp(), req.userAgent());
+                }
+                if (isDomainStatusFailure(e)) {
+                    // AccountLocked (423), AccountNotActive (403), AuthMethodDisabled (4xx)
+                    // and OTP-exhausted (429) keep their own HTTP status.
+                    throw e;
+                }
+                if (noGuessLost) {
+                    return VerifyMfaStepResponse.retryableError("STEP_NOT_APPLIED",
+                            "Verification could not be completed. Please try again.");
+                }
+                if (challengeRequest) {
+                    auditFailedSafely(awaiting.session().getUserId().toString(), req.method(),
+                            "challenge-error: " + e.getClass().getSimpleName(), req.clientIp(), req.userAgent());
+                    return VerifyMfaStepResponse.error("Challenge could not be created");
+                }
+                auditFailedSafely(awaiting.session().getUserId().toString(), req.method(),
+                        "step_apply_error: " + e.getClass().getSimpleName(), req.clientIp(), req.userAgent());
+                return VerifyMfaStepResponse.error("Verification could not be completed. Please try again.");
+            }
+            settleRemoteAttempt(awaiting, verified, attempt, req);
+        }
+        return switch (attempt) {
+            case Finished finished -> finished.response();
+            case Advanced advanced -> respondToAdvance(advanced, req);
+            case AwaitingRemoteVerification awaiting -> throw new IllegalStateException(
+                    "MFA step for method " + req.method() + " still awaits its remote verification");
+        };
+    }
+
+    /**
+     * Settles the reservation of a remote attempt that ended without applying its
+     * verdict. A proven success (valid code), a challenge and a factor the verifier
+     * could not judge are given back, and a valid code that was discarded is audited;
+     * a judged wrong guess keeps its reservation as the strike.
+     */
+    private void settleRemoteAttempt(AwaitingRemoteVerification awaiting, RemoteVerification verified,
+                                     StepAttempt attempt, VerifyMfaStepRequest req) {
+        if (!verified.reserved() || isStepApplied(attempt) || verified.outcome().keepsReservation()) {
+            return;
+        }
+        MfaStepResult result = verified.outcome().result();
+        UUID userId = awaiting.user().getId();
+        releaseReservationSafely(userId, awaiting.handler().supports(), "verdict not applied");
+        if (result.valid()) {
+            auditFailedSafely(awaiting.session().getUserId().toString(), req.method(),
+                    notAppliedReason(result, notAppliedSuffix(attempt)), req.clientIp(), req.userAgent());
+        }
+    }
+
+    /**
+     * Audit reason for a verdict that was obtained but not applied. It names what was lost: only
+     * an accepted factor is a valid code; a challenge asked for more input and judged nothing.
+     */
+    private static String notAppliedReason(MfaStepResult result, String cause) {
+        if (result.valid()) {
+            return "valid_code_not_applied_" + cause;
+        }
+        return result.isChallenge() ? "challenge_not_delivered_" + cause : MfaFailureReasons.VERIFIER_UNAVAILABLE;
+    }
+
+    /** Exceptions that carry their own HTTP status (kept by the controller's handler). */
+    private static boolean isDomainStatusFailure(RuntimeException e) {
+        return e instanceof com.fivucsas.identity.domain.exception.AccountLockedException
+                || e instanceof com.fivucsas.identity.domain.exception.AccountNotActiveException
+                || e instanceof com.fivucsas.identity.domain.exception.AuthMethodDisabledException
+                || e instanceof OtpAttemptsExhaustedException;
+    }
+
+    /** Timeout / transport failures are ambiguous guesses: the reservation must stay. */
+    private static boolean isTimeoutOrTransportFailure(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof java.io.IOException
+                    || t instanceof java.util.concurrent.TimeoutException
+                    || t instanceof org.springframework.web.client.RestClientException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isStepApplied(StepAttempt attempt) {
+        if (attempt instanceof Advanced) {
+            return true;
+        }
+        if (attempt instanceof Finished finished) {
+            Map<String, Object> body = finished.response().body();
+            return body != null && "AUTHENTICATED".equals(body.get("status"));
+        }
+        return false;
+    }
+
+    private static String notAppliedSuffix(StepAttempt attempt) {
+        if (attempt instanceof Finished finished) {
+            Map<String, Object> body = finished.response().body();
+            Object error = body != null ? body.get("error") : null;
+            if ("STEP_ALREADY_PROCESSED".equals(error)) {
+                return "step_already_processed";
+            }
+            if ("METHOD_ALREADY_USED".equals(error)) {
+                return "method_already_used";
+            }
+            if ("METHOD_NOT_PERMITTED".equals(error)) {
+                return "method_not_permitted";
+            }
+            if (finished.response().status() == VerifyMfaStepResponse.Status.UNAUTHORIZED) {
+                return "session_invalid";
+            }
+            if (finished.response().status() == VerifyMfaStepResponse.Status.BAD_REQUEST) {
+                return "session_completed";
+            }
+        }
+        return "not_applied";
+    }
+
+    /** What one step transaction ended with. */
+    private sealed interface StepAttempt permits Finished, AwaitingRemoteVerification, Advanced {
+    }
+
+    /** The response is complete. */
+    private record Finished(VerifyMfaStepResponse response) implements StepAttempt {
+    }
+
+    /** The gates passed and the factor must now be verified by a remote service, outside any transaction. */
+    private record AwaitingRemoteVerification(MfaSession session, User user, VerifyMfaStepHandler handler,
+                                              Map<String, Object> data, boolean reserved) implements StepAttempt {
+    }
+
+    /** The session moved to the next step; the response still needs the enrollment probe. */
+    private record Advanced(UUID userId, UUID flowId, int nextStepOrder, int totalSteps,
+                            List<String> completedMethods, boolean hasPassword,
+                            String preferred2faMethod) implements StepAttempt {
+    }
+
+    /** A handler's verdict, or the exception it threw, so it can be applied in a later transaction. */
+    private record HandlerOutcome(MfaStepResult result, RuntimeException failure) {
+
+        static HandlerOutcome of(java.util.function.Supplier<MfaStepResult> verification) {
+            try {
+                return new HandlerOutcome(verification.get(), null);
+            } catch (RuntimeException e) {
+                return new HandlerOutcome(null, e);
+            }
+        }
+
+        MfaStepResult get() {
+            if (failure != null) {
+                throw failure;
+            }
+            return result;
+        }
+
+        /**
+         * Whether the reserved attempt stays as a strike when this outcome was not applied: a
+         * judged failure, or a handler that threw (it may have judged the factor before).
+         */
+        boolean keepsReservation() {
+            return failure != null || result == null || result.isJudgedFailure();
+        }
+    }
+
+    /** A remote verdict and the session as it was when the gates passed. */
+    private record RemoteVerification(MfaSession atGate, HandlerOutcome outcome, boolean reserved) {
+
+        /** Whether the locked session is still the very session (and owner) the gates ran for. */
+        boolean isSameSession(MfaSession current) {
+            return current != null
+                    && Objects.equals(current.getId(), atGate.getId())
+                    && Objects.equals(current.getSessionToken(), atGate.getSessionToken())
+                    && Objects.equals(current.getUserId(), atGate.getUserId())
+                    && Objects.equals(current.getTenantId(), atGate.getTenantId())
+                    && Objects.equals(current.getFlowId(), atGate.getFlowId());
+        }
+
+        /** Whether the session is still at the step the remote verdict was obtained for. */
+        boolean isStillCurrent(MfaSession current) {
+            return isSameSession(current)
+                    && current.getCurrentStep() == atGate.getCurrentStep()
+                    && Objects.equals(current.getStepsData(), atGate.getStepsData());
+        }
+    }
+
+    /**
+     * Runs one step attempt inside a transaction that holds the MFA session row lock.
+     * {@code remote} is null on the first attempt; for a factor that calls a remote
+     * service the first attempt then stops at the factor check and returns
+     * {@link AwaitingRemoteVerification}, and the second attempt carries the verdict.
+     */
+    private StepAttempt attemptStep(VerifyMfaStepRequest req, RemoteVerification remote, DeferredEffects effects) {
         // Pessimistic-lock the MFA session row for the duration of this step.
         // Without it, two parallel correct OTP submissions in the same window
         // would both pass the read → validate → save block and double-credit
         // completedMethods, advancing currentStep twice in one race. Closes
-        // audit-edge 2026-04-28 P0 #1.
+        // audit-edge 2026-04-28 P0 #1. A factor verified by a remote service is
+        // checked without the lock; the second attempt re-locks the row and
+        // refuses the verdict if the session moved on meanwhile.
         Optional<MfaSession> sessionOpt = mfaSessionRepository
                 .findBySessionTokenForUpdate(req.sessionToken());
         if (sessionOpt.isEmpty()) {
-            return VerifyMfaStepResponse.unauthorized("Invalid or expired MFA session");
+            return new Finished(VerifyMfaStepResponse.unauthorized("Invalid or expired MFA session"));
         }
         MfaSession session = sessionOpt.get();
+        if (remote != null && !remote.isSameSession(session)) {
+            log.warn("AUDIT: MFA remote verdict rejected: the locked session is not the one the gates ran for, "
+                    + "method: {}, atGateUserId={}, ip={}", req.method(), remote.atGate().getUserId(), req.clientIp());
+            return new Finished(VerifyMfaStepResponse.unauthorized("Invalid or expired MFA session"));
+        }
         if (session.isExpired()) {
             mfaSessionRepository.delete(session);
-            return VerifyMfaStepResponse.unauthorized("MFA session expired. Please login again.");
+            return new Finished(VerifyMfaStepResponse.unauthorized("MFA session expired. Please login again."));
         }
         if (session.isCompleted()) {
-            return VerifyMfaStepResponse.badRequest("MFA session already completed");
+            return new Finished(VerifyMfaStepResponse.badRequest("MFA session already completed"));
         }
 
         User user = userRepository.findById(session.getUserId())
@@ -200,23 +447,29 @@ public class VerifyMfaStepService {
         // legacy /auth/login path checked these, so online guessing here never tripped
         // the 5-strike lock and SUSPENDED/INACTIVE users could still complete MFA.
         // Throws 423 (locked) / 403 (not active) before any factor is verified.
-        loginAccountStateGuard.enforceLoginAllowed(user, user.getEmail(), req.clientIp());
+        loginAccountStateGuard.enforceLoginAllowed(user, user.getEmail(), req.clientIp(), effects);
 
         AuthMethodType methodType;
         try {
             methodType = AuthMethodType.valueOf(req.method());
         } catch (IllegalArgumentException e) {
-            return VerifyMfaStepResponse.badRequest("Unknown auth method: " + req.method());
+            return new Finished(VerifyMfaStepResponse.badRequest("Unknown auth method: " + req.method()));
         }
 
         // SECURITY (defect K3): enforce the per-FACTOR lock. A locked FACE must
         // not block TOTP/OTP, and a success on another factor must not clear it.
-        loginAccountStateGuard.enforceFactorAllowed(
-                user.getId(), methodType, user.getEmail(), req.clientIp());
+        // Read inside this transaction; its writes run after it ends (#285).
+        // The second transaction of a reserved remote attempt skips this check:
+        // its own reservation may itself have armed the lock on the last allowed
+        // attempt, and that attempt must still receive its verdict.
+        if (remote == null || !remote.reserved()) {
+            loginAccountStateGuard.enforceFactorAllowed(
+                    user.getId(), methodType, user.getEmail(), req.clientIp(), effects);
+        }
 
         VerifyMfaStepHandler handler = handlers.get(methodType);
         if (handler == null) {
-            return VerifyMfaStepResponse.badRequest("No handler registered for: " + methodType);
+            return new Finished(VerifyMfaStepResponse.badRequest("No handler registered for: " + methodType));
         }
 
         // ENFORCEMENT CHOKEPOINT (single place): reject a step whose method is
@@ -230,8 +483,9 @@ public class VerifyMfaStepService {
         if (!tenantAuthMethodPolicy.isLoginMethodAllowedForTenant(session.getTenantId(), methodType)) {
             log.warn("AUDIT: MFA step rejected — method {} is disabled for tenantId={}, userId={}, ip={}",
                     methodType, session.getTenantId(), session.getUserId(), req.clientIp());
-            auditLogPort.logMfaStepFailed(session.getUserId().toString(), req.method(),
-                    "auth_method_disabled_for_tenant", req.clientIp(), req.userAgent());
+            String userId = session.getUserId().toString();
+            effects.afterCompletion(() -> auditLogPort.logMfaStepFailed(userId, req.method(),
+                    "auth_method_disabled_for_tenant", req.clientIp(), req.userAgent()));
             throw new com.fivucsas.identity.domain.exception.AuthMethodDisabledException(methodType.name());
         }
 
@@ -257,17 +511,31 @@ public class VerifyMfaStepService {
         if (!permittedTypes.isEmpty() && !permittedTypes.contains(methodType) && !alreadyCompletedElsewhere) {
             log.warn("AUDIT: MFA step rejected — method {} not permitted on step {} for userId={}, ip={}",
                     methodType, session.getCurrentStep(), session.getUserId(), req.clientIp());
-            auditLogPort.logMfaStepFailed(session.getUserId().toString(), req.method(),
-                    "method_not_permitted_for_step", req.clientIp(), req.userAgent());
-            return VerifyMfaStepResponse.methodNotPermitted(
+            String userId = session.getUserId().toString();
+            effects.afterCompletion(() -> auditLogPort.logMfaStepFailed(userId, req.method(),
+                    "method_not_permitted_for_step", req.clientIp(), req.userAgent()));
+            return new Finished(VerifyMfaStepResponse.methodNotPermitted(
                     session.getCurrentStep(),
                     session.getTotalSteps(),
                     permittedTypes.stream().map(Enum::name)
                             .collect(java.util.stream.Collectors.toCollection(java.util.TreeSet::new)),
-                    session.getCompletedMethods());
+                    session.getCompletedMethods()));
         }
 
         Map<String, Object> data = req.data() != null ? req.data() : Map.of();
+
+        // Malformed payload (wrong JSON type for a string/list/object field) is a
+        // 400 BEFORE any reservation, in every handler: no strike for a request
+        // that judged no guess.
+        String inputError = MfaStepInputValidator.validate(methodType, data);
+        if (inputError != null) {
+            log.warn("AUDIT: MFA step rejected — malformed input for method {}, userId={}: {}",
+                    methodType, session.getUserId(), inputError);
+            String sessionUserId = session.getUserId().toString();
+            effects.afterCompletion(() -> auditLogPort.logMfaStepFailed(sessionUserId, req.method(),
+                    "malformed_input", req.clientIp(), req.userAgent()));
+            return new Finished(VerifyMfaStepResponse.badRequest("Invalid request payload: " + inputError));
+        }
 
         // WebAuthn two-phase flow: a request with action=challenge produces a
         // server challenge that the browser feeds to navigator.credentials.get
@@ -282,45 +550,11 @@ public class VerifyMfaStepService {
         // double-process counters / attempt tracking).
         boolean isChallengeRequest = "challenge".equals(data.get("action"));
         if (isChallengeRequest) {
-            try {
-                MfaStepResult challengeResult = handler.verify(session, user, data);
-                if (challengeResult.isChallenge()) {
-                    return VerifyMfaStepResponse.passthrough(challengeResult.challengeResponse());
-                }
-                // Handler returned a non-challenge result for action=challenge.
-                // This is a contract violation — surface as 400 instead of
-                // calling the handler a second time on the verification path.
-                log.warn("AUDIT: MFA challenge handler returned non-challenge result — method: {}, userId={}",
-                        req.method(), session.getUserId());
-                auditLogPort.logMfaStepFailed(session.getUserId().toString(), req.method(),
-                        "challenge-handler-contract-violation", req.clientIp(), req.userAgent());
-                return VerifyMfaStepResponse.badRequest(
-                        "Challenge action is not supported for method " + req.method());
-            } catch (OtpAttemptsExhaustedException e) {
-                // OTP attempt budget exhausted — surface as 429 via
-                // GlobalExceptionHandler (with Retry-After); never swallow into
-                // a generic 200 ERROR. Re-throw to honour the rate-limit contract.
-                throw e;
-            } catch (RuntimeException e) {
-                // Handler signature is `verify(...) throws nothing` — only
-                // RuntimeExceptions can escape. We re-set the interrupt flag
-                // if the cause chain contains an InterruptedException (e.g.
-                // an HTTP client wrapping InterruptedException in
-                // RuntimeException) so cooperative cancellation isn't lost.
-                if (containsInterrupted(e)) {
-                    Thread.currentThread().interrupt();
-                }
-                // Detailed message goes to the server log + audit row only —
-                // never the client (could leak upstream IDs / config / stack
-                // context). User sees a stable, non-leaking message.
-                log.error("AUDIT: MFA challenge error — method: {}, userId={}, ip={}, userAgent={}",
-                        req.method(), session.getUserId(),
-                        req.clientIp(), req.userAgent(), e);
-                auditLogPort.logMfaStepFailed(session.getUserId().toString(), req.method(),
-                        "challenge-error: " + e.getClass().getSimpleName(),
-                        req.clientIp(), req.userAgent());
-                return VerifyMfaStepResponse.error("Challenge could not be created");
+            HandlerOutcome challengeOutcome = verdict(handler, session, user, data, remote);
+            if (challengeOutcome == null) {
+                return new AwaitingRemoteVerification(session, user, handler, data, false);
             }
+            return new Finished(respondToChallenge(challengeOutcome, session, req, effects));
         }
 
         // Same-method prevention (substitution guard, NOT a retry guard). See
@@ -332,21 +566,38 @@ public class VerifyMfaStepService {
         List<String> completedMethods = session.getCompletedMethods();
         Set<String> currentStepMethodNames = resolveCurrentStepMethodNames(session);
         boolean submittedMethodIsExpectedAtCurrentStep = currentStepMethodNames.contains(reuseKey);
+        UUID userId = user.getId();
         if (completedMethods.contains(reuseKey) && !submittedMethodIsExpectedAtCurrentStep) {
             log.warn("AUDIT: MFA same-method reuse attempt — method: {}, userId={}, ip={}, userAgent={}",
-                    req.method(), user.getId(), req.clientIp(), req.userAgent());
-            return VerifyMfaStepResponse.methodAlreadyUsed(
+                    req.method(), userId, req.clientIp(), req.userAgent());
+            return new Finished(VerifyMfaStepResponse.methodAlreadyUsed(
                     session.getCurrentStep(),
                     session.getTotalSteps(),
                     currentStepMethodNames,
-                    completedMethods);
+                    completedMethods));
+        }
+
+        // Reserve this verification attempt atomically inside this transaction,
+        // under the session row lock, BEFORE the factor is checked (and before
+        // any remote call). Parallel wrong tries then cannot all read the old
+        // count, and a crash or timeout can never hand out a free guess. A
+        // remote attempt's reservation is settled by the caller once the second
+        // transaction has run; a local attempt is settled below.
+        boolean reservationHeld = remote != null && remote.reserved();
+        if (remote == null) {
+            loginAccountStateGuard.reserveAttempt(userId, methodType, user.getEmail(), req.clientIp(), effects);
+            reservationHeld = true;
         }
 
         // Per-method verification — handler may also short-circuit with a
         // CHALLENGE response (WebAuthn two-phase flow).
+        HandlerOutcome outcome = verdict(handler, session, user, data, remote);
+        if (outcome == null) {
+            return new AwaitingRemoteVerification(session, user, handler, data, reservationHeld);
+        }
         MfaStepResult result;
         try {
-            result = handler.verify(session, user, data);
+            result = outcome.get();
         } catch (OtpAttemptsExhaustedException e) {
             // OTP attempt budget exhausted — surface as 429 via
             // GlobalExceptionHandler (with Retry-After); never swallow into a
@@ -361,14 +612,48 @@ public class VerifyMfaStepService {
             log.error("AUDIT: MFA step error — method: {}, userId={}, ip={}, userAgent={}",
                     req.method(), session.getUserId(),
                     req.clientIp(), req.userAgent(), e);
-            auditLogPort.logMfaStepFailed(session.getUserId().toString(), req.method(),
-                    "error: " + e.getClass().getSimpleName(),
-                    req.clientIp(), req.userAgent());
-            return VerifyMfaStepResponse.error("Verification could not be completed");
+            // A handler exception that is not a timeout/transport failure judged no
+            // guess (for example a malformed payload that slipped past validation):
+            // give the reservation back, never a free guess for a timeout/crash.
+            boolean noGuessJudged = !isTimeoutOrTransportFailure(e);
+            if (reservationHeld && noGuessJudged) {
+                loginAccountStateGuard.releaseAttempt(userId, methodType);
+            }
+            String sessionUserId = session.getUserId().toString();
+            String reason = "error: " + e.getClass().getSimpleName();
+            effects.afterCompletion(() -> auditLogPort.logMfaStepFailed(sessionUserId, req.method(),
+                    reason, req.clientIp(), req.userAgent()));
+            if (e instanceof ClassCastException) {
+                return new Finished(VerifyMfaStepResponse.badRequest("Invalid request payload"));
+            }
+            return new Finished(VerifyMfaStepResponse.error("Verification could not be completed"));
         }
 
         if (result.isChallenge()) {
-            return VerifyMfaStepResponse.passthrough(result.challengeResponse());
+            // No verdict was obtained (for example FACE_IMAGE_REQUIRED or a
+            // WebAuthn challenge): give the reservation back and audit with its
+            // own reason. A remote attempt's reservation is returned by
+            // settleRemoteAttempt after its transaction.
+            if (remote == null && reservationHeld) {
+                loginAccountStateGuard.releaseAttempt(userId, methodType);
+            }
+            return new Finished(VerifyMfaStepResponse.passthrough(result.challengeResponse()));
+        }
+
+        if (result.notJudged()) {
+            // Outage of the verifier: nobody looked at the factor, so it is no wrong
+            // guess and must not bring the user closer to a lock. Given back like a
+            // challenge above.
+            if (remote == null && reservationHeld) {
+                loginAccountStateGuard.releaseAttempt(userId, methodType);
+            }
+            log.warn("AUDIT: MFA step not judged, verifier unavailable — method: {}, userId={}, ip={}",
+                    req.method(), userId, req.clientIp());
+            effects.afterCompletion(() -> auditLogPort.logMfaStepFailed(userId.toString(), req.method(),
+                    MfaFailureReasons.VERIFIER_UNAVAILABLE, req.clientIp(), req.userAgent()));
+            return new Finished(VerifyMfaStepResponse.retryableError("VERIFIER_UNAVAILABLE",
+                    "This verification service is temporarily unavailable. Please try again later "
+                            + "or use another method."));
         }
 
         if (!result.valid()) {
@@ -376,33 +661,56 @@ public class VerifyMfaStepService {
                     ? result.failureReason()
                     : resolveFailureReason(methodType, data);
             log.warn("AUDIT: MFA step failed — method: {}, reason: {}, userId={}, step: {}/{}, ip={}, userAgent={}",
-                    req.method(), reason, user.getId(), session.getCurrentStep(),
+                    req.method(), reason, userId, session.getCurrentStep(),
                     session.getTotalSteps(), req.clientIp(), req.userAgent());
-            auditLogPort.logMfaStepFailed(user.getId().toString(), req.method(), reason,
-                    req.clientIp(), req.userAgent());
-            // SECURITY (2026-06-01): path-independent strike counter — record the
-            // failed factor so online guessing through this path trips the lock at
-            // MAX_FAILED_ATTEMPTS. We do NOT throw here (returning the structured
-            // failure below) so the increment/lock commits; the lock is enforced on
-            // the NEXT attempt via enforceLoginAllowed (avoids a rollback-on-throw).
-            // SECURITY (defect K3): the strike is scoped to THIS method, so a
-            // successful password/other factor can no longer reset FACE's counter.
-            loginAccountStateGuard.recordFailedAttempt(
-                    user.getId(), methodType, user.getEmail(), req.clientIp());
+            String email = user.getEmail();
+            effects.afterCompletion(() -> auditLogPort.logMfaStepFailed(userId.toString(), req.method(), reason,
+                    req.clientIp(), req.userAgent()));
+            // SECURITY (2026-06-01): path-independent strike counter, scoped to THIS
+            // method (defect K3). The reservation made before the factor check IS
+            // this failure's strike: confirm and audit it, never increment again.
+            if (reservationHeld) {
+                loginAccountStateGuard.recordReservedFailure(
+                        userId, methodType, email, req.clientIp(), effects);
+            } else {
+                effects.afterCompletion(() -> loginAccountStateGuard.recordFailedAttempt(
+                        userId, methodType, email, req.clientIp()));
+            }
             // Edge case #5: include currentStep + expectedMethod + completedMethods so
             // clients can render "retry or switch method" UX without a separate GET.
-            return VerifyMfaStepResponse.failed(
+            return new Finished(VerifyMfaStepResponse.failed(
                     "Verification failed for " + req.method(),
                     session.getCurrentStep(),
                     session.getTotalSteps(),
                     req.method(),
-                    completedMethods);
+                    completedMethods));
+        }
+
+        if (remote != null) {
+            if (!remote.isStillCurrent(session)) {
+                log.warn("AUDIT: MFA step result discarded: session moved on during remote verification, "
+                                + "method: {}, userId={}, step: {}/{}, ip={}",
+                        req.method(), userId, session.getCurrentStep(), session.getTotalSteps(), req.clientIp());
+                return new Finished(VerifyMfaStepResponse.stepAlreadyProcessed(
+                        session.getCurrentStep(), session.getTotalSteps(), completedMethods));
+            }
+            // The one session field a handler writes: PUZZLE pins the digest of the
+            // embedding its attested binding matched (read by a later FACE step).
+            if (remote.atGate().getLivenessEmbeddingSha256() != null) {
+                session.setLivenessEmbeddingSha256(remote.atGate().getLivenessEmbeddingSha256());
+            }
         }
 
         // Step verified — advance session.
-        // SECURITY (defect K3): reset ONLY this factor's strikes; the other
-        // factors' counters stay until the whole flow completes.
-        loginAccountStateGuard.recordSuccess(user.getId(), methodType);
+        // SECURITY (defect K3): reset ONLY this factor's strikes; the other factors'
+        // counters stay until the whole flow completes. Runs in its own transaction
+        // once this one has committed the advanced session. On a proven success this
+        // also gives the reservation back.
+        effects.afterCommit(() -> loginAccountStateGuard.recordSuccess(userId, methodType));
+        if (result.onSuccess() != null) {
+            Runnable sideEffect = result.onSuccess();
+            effects.afterCommit(() -> runSuccessSideEffectSafely(sideEffect, userId, methodType));
+        }
         // Sliding TTL: a verified step earns more time so a long multi-factor
         // flow (notably a FACE step) doesn't expire the session out from under
         // the user. Capped at MFA_SESSION_MAX_TTL from creation so an abandoned
@@ -419,21 +727,126 @@ public class VerifyMfaStepService {
         // entire body for this reason; the refactor must preserve it.
         try {
             if (session.allStepsCompleted()) {
-                return completeMfa(session, user, req);
+                return new Finished(completeMfa(session, user, req, effects));
             }
-            return advanceToNextStep(session, user, req);
+            return advanceToNextStep(session, user);
         } catch (RuntimeException e) {
+            return new Finished(orchestrationError(req, userId, e, effects::afterCompletion));
+        }
+    }
+
+    /**
+     * The handler's verdict for this attempt: the remote one carried in from the
+     * previous attempt, the local handler's run right here (inside the transaction),
+     * or null when a remote handler still has to run outside the transaction.
+     */
+    private static HandlerOutcome verdict(VerifyMfaStepHandler handler, MfaSession session, User user,
+                                          Map<String, Object> data, RemoteVerification remote) {
+        if (remote != null) {
+            return remote.outcome();
+        }
+        if (handler.callsRemoteService()) {
+            return null;
+        }
+        return HandlerOutcome.of(() -> handler.verify(session, user, data));
+    }
+
+    private VerifyMfaStepResponse respondToChallenge(HandlerOutcome challengeOutcome, MfaSession session,
+                                                     VerifyMfaStepRequest req, DeferredEffects effects) {
+        String sessionUserId = session.getUserId().toString();
+        try {
+            MfaStepResult challengeResult = challengeOutcome.get();
+            if (challengeResult.isChallenge()) {
+                return VerifyMfaStepResponse.passthrough(challengeResult.challengeResponse());
+            }
+            // Handler returned a non-challenge result for action=challenge.
+            // This is a contract violation — surface as 400 instead of
+            // calling the handler a second time on the verification path.
+            log.warn("AUDIT: MFA challenge handler returned non-challenge result — method: {}, userId={}",
+                    req.method(), session.getUserId());
+            effects.afterCompletion(() -> auditLogPort.logMfaStepFailed(sessionUserId, req.method(),
+                    "challenge-handler-contract-violation", req.clientIp(), req.userAgent()));
+            return VerifyMfaStepResponse.badRequest(
+                    "Challenge action is not supported for method " + req.method());
+        } catch (OtpAttemptsExhaustedException e) {
+            // OTP attempt budget exhausted — surface as 429 via
+            // GlobalExceptionHandler (with Retry-After); never swallow into
+            // a generic 200 ERROR. Re-throw to honour the rate-limit contract.
+            throw e;
+        } catch (RuntimeException e) {
+            // Handler signature is `verify(...) throws nothing` — only
+            // RuntimeExceptions can escape. We re-set the interrupt flag
+            // if the cause chain contains an InterruptedException (e.g.
+            // an HTTP client wrapping InterruptedException in
+            // RuntimeException) so cooperative cancellation isn't lost.
             if (containsInterrupted(e)) {
                 Thread.currentThread().interrupt();
             }
-            // Detailed message in server log + audit only.
-            log.error("AUDIT: MFA orchestration error — method: {}, userId={}, ip={}, userAgent={}",
-                    req.method(), user.getId(),
+            // Detailed message goes to the server log + audit row only —
+            // never the client (could leak upstream IDs / config / stack
+            // context). User sees a stable, non-leaking message.
+            log.error("AUDIT: MFA challenge error — method: {}, userId={}, ip={}, userAgent={}",
+                    req.method(), session.getUserId(),
                     req.clientIp(), req.userAgent(), e);
-            auditLogPort.logMfaStepFailed(user.getId().toString(), req.method(),
-                    "orchestration-error: " + e.getClass().getSimpleName(),
-                    req.clientIp(), req.userAgent());
-            return VerifyMfaStepResponse.error("MFA could not be completed");
+            String reason = "challenge-error: " + e.getClass().getSimpleName();
+            effects.afterCompletion(() -> auditLogPort.logMfaStepFailed(sessionUserId, req.method(),
+                    reason, req.clientIp(), req.userAgent()));
+            return VerifyMfaStepResponse.error("Challenge could not be created");
+        }
+    }
+
+    /**
+     * Post-verification failure (flow lookup, token mint, enrollment probe): a
+     * structured ERROR and an audit row instead of a 500. {@code auditWriter} runs
+     * the audit write now or after the current transaction.
+     */
+    private VerifyMfaStepResponse orchestrationError(VerifyMfaStepRequest req, UUID userId, RuntimeException e,
+                                                     java.util.function.Consumer<Runnable> auditWriter) {
+        if (containsInterrupted(e)) {
+            Thread.currentThread().interrupt();
+        }
+        // Detailed message in server log + audit only.
+        log.error("AUDIT: MFA orchestration error — method: {}, userId={}, ip={}, userAgent={}",
+                req.method(), userId,
+                req.clientIp(), req.userAgent(), e);
+        String reason = "orchestration-error: " + e.getClass().getSimpleName();
+        auditWriter.accept(() -> auditLogPort.logMfaStepFailed(userId.toString(), req.method(),
+                reason, req.clientIp(), req.userAgent()));
+        return VerifyMfaStepResponse.error("MFA could not be completed");
+    }
+
+    /** Logs loudly when an audit write after commit (or outside a transaction) fails. */
+    private void runAuditSafely(String what, Runnable auditWrite) {
+        try {
+            auditWrite.run();
+        } catch (RuntimeException e) {
+            log.error("AUDIT WRITE FAILED after the work was committed: {}: {}", what, e.getMessage(), e);
+        }
+    }
+
+    /** Audits a failed MFA step without letting an audit failure replace the outcome. */
+    private void auditFailedSafely(String userId, String method, String reason, String clientIp, String userAgent) {
+        runAuditSafely("MFA_STEP_FAILED userId=" + userId + ", method=" + method + ", reason=" + reason,
+                () -> auditLogPort.logMfaStepFailed(userId, method, reason, clientIp, userAgent));
+    }
+
+    /** Gives a reserved attempt back, logging (never masking the response) when that write fails. */
+    private void releaseReservationSafely(UUID userId, AuthMethodType method, String context) {
+        try {
+            loginAccountStateGuard.releaseAttempt(userId, method);
+        } catch (RuntimeException e) {
+            log.error("Failed to release the reserved MFA attempt ({}): userId={}, method={}: {}",
+                    context, userId, method, e.getMessage(), e);
+        }
+    }
+
+    /** Runs a handler's success side effect after commit; failure is logged, never fails the step. */
+    private void runSuccessSideEffectSafely(Runnable sideEffect, UUID userId, AuthMethodType method) {
+        try {
+            sideEffect.run();
+        } catch (RuntimeException e) {
+            log.error("MFA step success side effect failed after commit: userId={}, method={}: {}",
+                    userId, method, e.getMessage(), e);
         }
     }
 
@@ -474,17 +887,20 @@ public class VerifyMfaStepService {
         }
     }
 
-    private VerifyMfaStepResponse completeMfa(MfaSession session, User user, VerifyMfaStepRequest req) {
+    private VerifyMfaStepResponse completeMfa(MfaSession session, User user, VerifyMfaStepRequest req,
+                                              DeferredEffects effects) {
         session.complete();
         mfaSessionRepository.save(session);
         // Authors-only trial (V90): the real login machinery is the ONLY source of
         // an accept. Observation only — the recorder never blocks or fails a login.
         authorTrialRecorder.accepted(session.getId(), session.getTenantId());
 
-        // SECURITY (defect K3): the WHOLE MFA flow is now complete — the only
-        // point that clears every factor's strike counter. The id comes from the
-        // session so this new call does not add another entity.User dependency.
-        loginAccountStateGuard.recordFlowCompleted(session.getUserId());
+        // SECURITY (defect K3): the WHOLE MFA flow is now complete: the only
+        // point that clears every factor's strike counter, once this transaction
+        // has committed the completed session. The id comes from the session so
+        // this call does not add another entity.User dependency.
+        UUID completedUserId = session.getUserId();
+        effects.afterCommit(() -> loginAccountStateGuard.recordFlowCompleted(completedUserId));
 
         // RFC 8176 amr: resolved through the shared AmrMapping so this N-step
         // completion and the single-step mint (AuthenticateUserService) emit an
@@ -500,14 +916,17 @@ public class VerifyMfaStepService {
         RefreshToken refreshToken = refreshTokenService.createRefreshToken(
                 user, session.getIpAddress(), session.getUserAgent());
 
+        UUID userId = user.getId();
         log.info("AUDIT: MFA complete — methods: {}, userId={}, ip={}, userAgent={}",
-                amr, user.getId(), req.clientIp(), req.userAgent());
-        auditLogPort.logMfaComplete(user.getId().toString(), amr, req.clientIp(), req.userAgent());
+                amr, userId, req.clientIp(), req.userAgent());
+        effects.afterCommit(() -> runAuditSafely("MFA_COMPLETE userId=" + userId,
+                () -> auditLogPort.logMfaComplete(userId.toString(), amr, req.clientIp(), req.userAgent())));
 
-        // #15 — MFA login completed: UPSERT a UserDevice row so the user surfaces
+        // #15: MFA login completed: UPSERT a UserDevice row so the user surfaces
         // in the dashboard Devices view. Best-effort (the impl swallows all errors)
-        // so device tracking can never fail the login.
-        manageDeviceUseCase.recordLoginDevice(user.getId(), req.userAgent());
+        // so device tracking can never fail the login. Runs after this transaction
+        // committed, so its own REQUIRES_NEW transaction is the only connection held.
+        effects.afterCommit(() -> manageDeviceUseCase.recordLoginDevice(userId, req.userAgent()));
 
         UserResponse userResponse =
                 com.fivucsas.identity.application.mapper.UserResponseMapper.toResponse(user);
@@ -521,12 +940,53 @@ public class VerifyMfaStepService {
         return VerifyMfaStepResponse.passthrough(body);
     }
 
-    private VerifyMfaStepResponse advanceToNextStep(MfaSession session, User user, VerifyMfaStepRequest req) {
+    /**
+     * Saves the advanced session in the step transaction. The response needs the
+     * enrollment health of the next step's methods, which for FACE / VOICE asks the
+     * biometric-processor over HTTP, so it is built after this transaction ended
+     * ({@link #respondToAdvance}).
+     */
+    private Advanced advanceToNextStep(MfaSession session, User user) {
         mfaSessionRepository.save(session);
+        return new Advanced(user.getId(), session.getFlowId(), session.getCurrentStep(), session.getTotalSteps(),
+                List.copyOf(session.getCompletedMethods()),
+                AvailableMethodsResolver.hasPassword(user.getPasswordHash()),
+                user.getPreferred2faMethod());
+    }
 
-        AuthFlow flow = authFlowRepository.findById(session.getFlowId())
+    /**
+     * STEP_COMPLETED response, with no transaction held: the enrollment probe first
+     * (biometric HTTP), then a short read of the next step, then the audit row.
+     */
+    private VerifyMfaStepResponse respondToAdvance(Advanced advanced, VerifyMfaStepRequest req) {
+        try {
+            // DISPLAY list: the FULL step set (shared resolver — correct PASSWORD rule).
+            // Completed methods are NOT filtered out; the client marks them "already used"
+            // from `completedMethods` below. The METHOD_ALREADY_USED guard above is the
+            // actual enforcement, so showing a used method (disabled) leaks nothing.
+            Map<AuthMethodType, Boolean> healthStatus = enrollmentHealthService.validateEnrollments(advanced.userId());
+            Map<String, Object> body = transactionRunner.inTransaction(
+                    effects -> stepCompletedBody(advanced, healthStatus, req));
+
+            log.info("AUDIT: MFA step completed — method: {}, step: {}/{}, userId={}, ip={}, userAgent={}",
+                    req.method(), advanced.nextStepOrder() - 1, advanced.totalSteps(), advanced.userId(),
+                    req.clientIp(), req.userAgent());
+            // The step is already committed: an audit write that fails must be
+            // logged loudly, never turn the finished step into an error response.
+            runAuditSafely("MFA_STEP_COMPLETED userId=" + advanced.userId(),
+                    () -> auditLogPort.logMfaStepCompleted(advanced.userId().toString(), req.method(),
+                            advanced.nextStepOrder() - 1, advanced.totalSteps(), req.clientIp(), req.userAgent()));
+            return VerifyMfaStepResponse.passthrough(body);
+        } catch (RuntimeException e) {
+            return orchestrationError(req, advanced.userId(), e, Runnable::run);
+        }
+    }
+
+    private Map<String, Object> stepCompletedBody(Advanced advanced, Map<AuthMethodType, Boolean> healthStatus,
+                                                  VerifyMfaStepRequest req) {
+        AuthFlow flow = authFlowRepository.findById(advanced.flowId())
                 .orElseThrow(() -> new RuntimeException("Auth flow not found"));
-        int nextStepOrder = session.getCurrentStep();
+        int nextStepOrder = advanced.nextStepOrder();
         AuthFlowStep nextStep = flow.getSteps().stream()
                 .filter(s -> s.getStepOrder() == nextStepOrder)
                 .findFirst()
@@ -536,17 +996,12 @@ public class VerifyMfaStepService {
         // Exclude methods already completed earlier in this MFA session so the
         // next step never re-offers a just-completed method (e.g. FINGERPRINT
         // appearing in both step-2 and step-3 CHOICE lists).
-        Set<String> completedSoFar = new HashSet<>(session.getCompletedMethods());
-        // DISPLAY list: the FULL step set (shared resolver — correct PASSWORD rule).
-        // Completed methods are NOT filtered out; the client marks them "already used"
-        // from `completedMethods` below. The METHOD_ALREADY_USED guard above is the
-        // actual enforcement, so showing a used method (disabled) leaks nothing.
-        Map<AuthMethodType, Boolean> healthStatus = enrollmentHealthService.validateEnrollments(user.getId());
+        Set<String> completedSoFar = new HashSet<>(advanced.completedMethods());
         List<AvailableMfaMethod> availableMethods = availableMethodsResolver.build(
                 nextStep,
-                AvailableMethodsResolver.hasPassword(user.getPasswordHash()),
+                advanced.hasPassword(),
                 healthStatus,
-                user.getPreferred2faMethod());
+                advanced.preferred2faMethod());
         // Internal auto-routing (single-option auto-advance + alternatives) must still
         // ignore already-completed methods so the flow never re-offers a used factor.
         List<AvailableMfaMethod> selectable = availableMethods.stream()
@@ -562,21 +1017,15 @@ public class VerifyMfaStepService {
                 ? List.of()
                 : computeAlternativeMethods(selectable, nextPrimary);
 
-        log.info("AUDIT: MFA step completed — method: {}, step: {}/{}, userId={}, ip={}, userAgent={}",
-                req.method(), nextStepOrder - 1, session.getTotalSteps(), user.getId(),
-                req.clientIp(), req.userAgent());
-        auditLogPort.logMfaStepCompleted(user.getId().toString(), req.method(),
-                nextStepOrder - 1, session.getTotalSteps(), req.clientIp(), req.userAgent());
-
         Map<String, Object> body = new HashMap<>();
         body.put("status", "STEP_COMPLETED");
         body.put("mfaSessionToken", req.sessionToken());
         body.put("currentStep", nextStepOrder);
-        body.put("totalSteps", session.getTotalSteps());
+        body.put("totalSteps", advanced.totalSteps());
         body.put("availableMethods", availableMethods);
         body.put("alternativeMethods", alternativeMethods);
-        body.put("completedMethods", session.getCompletedMethods());
-        return VerifyMfaStepResponse.passthrough(body);
+        body.put("completedMethods", advanced.completedMethods());
+        return body;
     }
 
     /**

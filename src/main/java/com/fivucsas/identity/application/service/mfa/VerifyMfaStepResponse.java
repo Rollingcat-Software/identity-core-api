@@ -56,6 +56,20 @@ public record VerifyMfaStepResponse(Status status, Map<String, Object> body) {
                 Map.of("status", "ERROR", "message", message));
     }
 
+    /**
+     * A retryable failure: the step was not applied (the verified result was
+     * discarded, or applying it failed) and the client may safely try again. The
+     * factor's attempt reservation was returned, so no strike is held for it.
+     */
+    public static VerifyMfaStepResponse retryableError(String code, String message) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("status", "ERROR");
+        body.put("error", code);
+        body.put("message", message);
+        body.put("retryable", true);
+        return new VerifyMfaStepResponse(Status.OK, body);
+    }
+
     public static VerifyMfaStepResponse badRequest(String message) {
         return new VerifyMfaStepResponse(Status.BAD_REQUEST,
                 Map.of("status", "ERROR", "message", message));
@@ -123,6 +137,31 @@ public record VerifyMfaStepResponse(Status status, Map<String, Object> body) {
         body.put("permittedMethods", permittedMethods != null ? permittedMethods : Set.of());
         body.put("completedMethods", completedMethods != null ? completedMethods : List.of());
         body.put("nextAction", "SWITCH_METHOD");
+        return new VerifyMfaStepResponse(Status.CONFLICT, body);
+    }
+
+    /**
+     * A factor verified by a remote service (biometric-processor, SMS provider) is
+     * checked with no database transaction held (identity-core-api #285), so the
+     * MFA session row is not locked while it runs. If another request for the same
+     * session moved it on in the meantime, the verified result is not applied: it
+     * belonged to a step that no longer is the current one, and applying it would
+     * credit one factor twice. HTTP 409; the client re-reads the session state from
+     * the body and continues from the current step.
+     */
+    public static VerifyMfaStepResponse stepAlreadyProcessed(
+            int currentStep,
+            int totalSteps,
+            List<String> completedMethods) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("status", "ERROR");
+        body.put("error", "STEP_ALREADY_PROCESSED");
+        body.put("message", "This MFA step was already processed by another request. "
+                + "Reload the session step and try again if a factor is still required.");
+        body.put("retryable", true);
+        body.put("currentStep", currentStep);
+        body.put("totalSteps", totalSteps);
+        body.put("completedMethods", completedMethods != null ? completedMethods : List.of());
         return new VerifyMfaStepResponse(Status.CONFLICT, body);
     }
 }

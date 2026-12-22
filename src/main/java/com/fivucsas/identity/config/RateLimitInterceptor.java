@@ -20,6 +20,8 @@ import org.springframework.web.servlet.HandlerInterceptor;
  * - /api/v1/auth/mfa/qr-generate
  * - /api/v1/auth/mfa/step (SEC-P1 #4 — closes per-step OTP brute-force gap)
  * - /api/v1/oauth2/clients/{id}/public
+ * - /api/v1/biometric/** and /api/v1/auth/2fa/verify-method, per signed-in user
+ *   (each call is work for the biometric-processor that every tenant shares)
  *
  * @author FIVUCSAS Team
  * @since 1.0.0
@@ -28,6 +30,10 @@ import org.springframework.web.servlet.HandlerInterceptor;
 @RequiredArgsConstructor
 @Slf4j
 public class RateLimitInterceptor implements HandlerInterceptor {
+
+    private static final String BIOMETRIC_PATH = "/api/v1/biometric/";
+    private static final String BIOMETRIC_HEALTH_PATH = BIOMETRIC_PATH + "health";
+    private static final String BIOMETRIC_PUZZLES_PATH = BIOMETRIC_PATH + "puzzles/";
 
     private final RateLimitService rateLimitService;
     private final TrustedProxyIpResolver trustedProxyIpResolver;
@@ -114,9 +120,34 @@ public class RateLimitInterceptor implements HandlerInterceptor {
                     retryAfter
                 );
             }
+        } else if (path.startsWith(BIOMETRIC_PUZZLES_PATH)) {
+            // Training puzzles: one cheap call per finished challenge, no model runs.
+            String caller = callerOf(request, clientIp);
+            if (!rateLimitService.allowApiCall(caller)) {
+                throw tooManyBiometricRequests(response, caller, RateLimitService.RateLimitType.API);
+            }
+        } else if (path.contains("/auth/2fa/verify-method")
+                || (path.startsWith(BIOMETRIC_PATH) && !path.equals(BIOMETRIC_HEALTH_PATH))) {
+            String caller = callerOf(request, clientIp);
+            if (!rateLimitService.allowBiometricVerification(caller)) {
+                throw tooManyBiometricRequests(response, caller, RateLimitService.RateLimitType.BIOMETRIC);
+            }
         }
 
         return true;
+    }
+
+    /** Per user, so that people behind one school or office address do not share a budget. */
+    private static String callerOf(HttpServletRequest request, String clientIp) {
+        return request.getUserPrincipal() != null ? "user:" + request.getUserPrincipal().getName() : clientIp;
+    }
+
+    private RateLimitExceededException tooManyBiometricRequests(HttpServletResponse response, String caller,
+                                                                RateLimitService.RateLimitType type) {
+        long retryAfter = rateLimitService.getSecondsUntilRefill(caller, type);
+        response.setHeader("Retry-After", String.valueOf(retryAfter));
+        return new RateLimitExceededException(
+                "Too many biometric requests. Please wait and try again.", retryAfter);
     }
 
     private String getClientIP(HttpServletRequest request) {
