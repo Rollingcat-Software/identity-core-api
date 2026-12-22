@@ -97,6 +97,18 @@ class BiometricControllerTest {
         when(userRepository.findTenantIdById(any()))
                 .thenReturn(Optional.of(UUID.fromString(DEFAULT_SUBJECT_TENANT)));
         when(rbacService.canAccessTenant(any(UUID.class))).thenReturn(true);
+        when(rateLimitService.allowBiometricVerification(any())).thenReturn(true);
+    }
+
+    @Test
+    @DisplayName("over the per-user budget the request is refused with 429 before the processor is called")
+    void overTheRateLimit_ShouldReturn429() throws Exception {
+        when(rateLimitService.allowBiometricVerification(any())).thenReturn(false);
+
+        mockMvc.perform(delete("/api/v1/biometric/face/" + UUID.randomUUID()))
+                .andExpect(status().isTooManyRequests());
+
+        verify(biometricServicePort, org.mockito.Mockito.never()).deleteFace(any());
     }
 
     @Test
