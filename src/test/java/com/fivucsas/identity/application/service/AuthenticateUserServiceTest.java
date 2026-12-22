@@ -353,11 +353,10 @@ class AuthenticateUserServiceTest {
 
             when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(userOnVerge));
             when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(false);
-            // Strike-counting now lives in LoginAccountStateGuard.recordFailedAttempt
-            // (REQUIRES_NEW so it survives the caller's rollback). It returns true when
-            // THIS failure triggered the lock — that is what makes execute() raise
+            // The guard counts the strike (reserved before the comparison). It returns true
+            // when THIS failure triggered the lock — that is what makes execute() raise
             // AccountLockedException instead of InvalidCredentialsException.
-            when(loginAccountStateGuard.recordFailedAttempt(any(), any(), any(), any())).thenReturn(true);
+            when(loginAccountStateGuard.recordReservedFailure(any(), any(), any(), any(), any())).thenReturn(true);
 
             // When/Then — must surface AccountLockedException, NOT InvalidCredentialsException
             assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
@@ -370,7 +369,7 @@ class AuthenticateUserServiceTest {
                 });
 
             // The guard (not execute()) persists the strike now.
-            verify(loginAccountStateGuard).recordFailedAttempt(any(), any(), any(), any());
+            verify(loginAccountStateGuard).recordReservedFailure(any(), any(), any(), any(), any());
         }
 
         @Test
@@ -1189,22 +1188,43 @@ class AuthenticateUserServiceTest {
         // -- Connection use (#285): never two connections, never HTTP inside a transaction --
 
         @Test
-        @DisplayName("execute_WhenPasswordIsWrong_ShouldRecordTheStrikeAfterTheLoginTransactionRolledBack")
-        void execute_WhenPasswordIsWrong_ShouldRecordTheStrikeAfterTheLoginTransactionRolledBack() {
+        @DisplayName("execute_WhenPasswordIsWrong_ShouldReserveBeforeTheComparisonAndCommitTheStrike")
+        void execute_WhenPasswordIsWrong_ShouldReserveBeforeTheComparisonAndCommitTheStrike() {
+            var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
             when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
-            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(false);
-            List<Integer> openWhileRecording = new java.util.ArrayList<>();
-            when(loginAccountStateGuard.recordFailedAttempt(any(), eq(com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD),
-                    any(), any())).thenAnswer(invocation -> {
-                openWhileRecording.add(transactionManager.openTransactions());
+            List<String> order = new java.util.ArrayList<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                order.add("reserve:" + transactionManager.openTransactions());
+                return null;
+            }).when(loginAccountStateGuard).reserveAttempt(any(), eq(passwordMethod), any(), any(), any());
+            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenAnswer(invocation -> {
+                order.add("compare:" + transactionManager.openTransactions());
                 return false;
             });
 
             assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
                     .isInstanceOf(InvalidCredentialsException.class);
 
-            assertThat(openWhileRecording).containsExactly(0);
-            assertThat(transactionManager.events()).containsExactly("begin", "rollback");
+            assertThat(order).containsExactly("reserve:1", "compare:1");
+            assertThat(transactionManager.events()).as("the reservation is the strike, it must be committed")
+                    .containsExactly("begin", "commit");
+            verify(loginAccountStateGuard).recordReservedFailure(eq(existingUser.getId()), eq(passwordMethod),
+                    any(), any(), any());
+            verify(loginAccountStateGuard, never()).releaseAttempt(any(), any());
+        }
+
+        @Test
+        @DisplayName("execute_WhenNoAttemptIsLeft_ShouldRefuseWithoutComparingThePassword")
+        void execute_WhenNoAttemptIsLeft_ShouldRefuseWithoutComparingThePassword() {
+            var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
+            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
+            org.mockito.Mockito.doThrow(new AccountLockedException(60L)).when(loginAccountStateGuard)
+                    .reserveAttempt(any(), eq(passwordMethod), any(), any(), any());
+
+            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
+                    .isInstanceOf(AccountLockedException.class);
+
+            verify(passwordEncoder, never()).matches(any(), any());
         }
 
         @Test
@@ -1258,31 +1278,6 @@ class AuthenticateUserServiceTest {
         }
 
         @Test
-        @DisplayName("execute_WhenPasswordIsWrongAfterAnElapsedLock_ShouldClearTheLockBeforeCountingTheStrike")
-        void execute_WhenPasswordIsWrongAfterAnElapsedLock_ShouldClearTheLockBeforeCountingTheStrike() {
-            var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
-            when(userRepository.findByEmail("test@example.com")).thenReturn(Optional.of(existingUser));
-            when(passwordEncoder.matches("Password123!", VALID_BCRYPT_HASH)).thenReturn(false);
-            List<String> order = new java.util.ArrayList<>();
-            org.mockito.Mockito.doAnswer(invocation -> {
-                com.fivucsas.identity.application.service.transaction.DeferredEffects effects = invocation.getArgument(4);
-                effects.afterCompletion(() -> order.add("clear:" + transactionManager.openTransactions()));
-                return null;
-            }).when(loginAccountStateGuard).enforceFactorAllowed(any(), eq(passwordMethod), any(), any(), any());
-            when(loginAccountStateGuard.recordFailedAttempt(any(), eq(passwordMethod), any(), any()))
-                    .thenAnswer(invocation -> {
-                        order.add("strike:" + transactionManager.openTransactions());
-                        return false;
-                    });
-
-            assertThatThrownBy(() -> authenticateUserService.execute(validCommand))
-                    .isInstanceOf(InvalidCredentialsException.class);
-
-            assertThat(order).containsExactly("clear:0", "strike:0");
-            verify(loginAccountStateGuard, never()).recordFlowCompleted(any());
-        }
-
-        @Test
         @DisplayName("execute_WhenThePasswordFactorIsLocked_ShouldNeitherCheckThePasswordNorCountAStrike")
         void execute_WhenThePasswordFactorIsLocked_ShouldNeitherCheckThePasswordNorCountAStrike() {
             var passwordMethod = com.fivucsas.identity.domain.model.auth.AuthMethodType.PASSWORD;
@@ -1294,7 +1289,7 @@ class AuthenticateUserServiceTest {
                     .isInstanceOf(AccountLockedException.class);
 
             verify(passwordEncoder, never()).matches(any(), any());
-            verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any(), any());
+            verify(loginAccountStateGuard, never()).reserveAttempt(any(), any(), any(), any(), any());
             verify(loginAccountStateGuard, never()).recordFlowCompleted(any());
         }
 

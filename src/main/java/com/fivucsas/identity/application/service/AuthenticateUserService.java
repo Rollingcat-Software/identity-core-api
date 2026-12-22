@@ -94,9 +94,9 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
      * thread never holds more than one connection and never holds one across HTTP:</p>
      * <ol>
      *   <li>first-factor transaction: resolve the user, run the account and tenant
-     *       gates, verify the password, record the login;</li>
-     *   <li>after it ends: its audit rows, and on a wrong password the strike counter
-     *       (own transaction, committed even though the login fails);</li>
+     *       gates, reserve the attempt, verify the password, record the login. It commits
+     *       on a wrong password too, because the reserved attempt is the strike;</li>
+     *   <li>after it ends: its audit rows;</li>
      *   <li>no transaction: the enrollment-health probe (biometric HTTP), whose stale
      *       enrollment revocations run in their own short transaction;</li>
      *   <li>completion transaction: open the MFA session, or mint the tokens;</li>
@@ -109,12 +109,11 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
     public AuthenticationResponse execute(AuthenticateUserCommand command) {
         log.info("AUDIT: Login attempt — email={}, ip={}", command.getEmail(), command.getIpAddress());
 
-        VerifiedFirstFactor firstFactor;
-        try {
-            firstFactor = transactionRunner.inTransaction(effects -> verifyFirstFactor(command, effects));
-        } catch (PasswordRejected rejected) {
-            throw recordRejectedPassword(rejected.userId, command);
+        FirstFactorResult result = transactionRunner.inTransaction(effects -> verifyFirstFactor(command, effects));
+        if (result instanceof RejectedPassword rejected) {
+            throw rejectedPassword(rejected.locked(), command);
         }
+        VerifiedFirstFactor firstFactor = (VerifiedFirstFactor) result;
 
         UUID userId = firstFactor.userId();
         Optional<Map<AuthMethodType, Boolean>> enrollmentHealth = firstFactor.hasLoginFlow()
@@ -135,33 +134,27 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         return response;
     }
 
+    /** What the first-factor transaction ended with. */
+    private sealed interface FirstFactorResult permits VerifiedFirstFactor, RejectedPassword {
+    }
+
     /** Outcome of the first-factor transaction, carried into the completion transaction. */
     private record VerifiedFirstFactor(User user, UUID userId, boolean layer1IsPassword, Set<AuthMethodType> layer1Methods,
-                                       UserResponse userResponse, boolean hasLoginFlow) {
+                                       UserResponse userResponse, boolean hasLoginFlow) implements FirstFactorResult {
     }
 
     /**
-     * Wrong password: rolls the first-factor transaction back (exactly as the former
-     * single transaction did) so the strike counter can be recorded afterwards, in its
-     * own transaction, without a second connection.
+     * Wrong password. A result, not an exception: the attempt was reserved in this transaction
+     * before the password was compared, and the reservation is the strike, so the transaction
+     * must COMMIT. (Thrown out of it, the strike would be rolled back; written afterwards, every
+     * guess sent at the same moment would be compared before the first strike is counted.)
+     *
+     * @param locked whether this attempt locked the PASSWORD factor
      */
-    private static final class PasswordRejected extends RuntimeException {
-        private final UUID userId;
-
-        private PasswordRejected(UUID userId) {
-            super("password rejected", null, false, false);
-            this.userId = userId;
-        }
+    private record RejectedPassword(boolean locked) implements FirstFactorResult {
     }
 
-    private RuntimeException recordRejectedPassword(UUID userId, AuthenticateUserCommand command) {
-        // SECURITY (2026-06-01): the failed attempt is recorded in its OWN committed
-        // transaction (LoginAccountStateGuard) so the strike counter / lock SURVIVES
-        // the failed login (6 wrong passwords used to leave failed_login_attempts=0).
-        // SECURITY (defect K3): the strike is recorded on the PASSWORD factor only,
-        // so it can never reset another factor's counter.
-        boolean justLocked = loginAccountStateGuard.recordFailedAttempt(
-                userId, AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress());
+    private RuntimeException rejectedPassword(boolean justLocked, AuthenticateUserCommand command) {
         log.warn("AUDIT: Login failed: email={}, reason: invalid_password, ip={}",
                 command.getEmail(), command.getIpAddress());
         // P0-#5: when this attempt triggered the lockout, surface AccountLocked
@@ -172,7 +165,7 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
         return new InvalidCredentialsException();
     }
 
-    private VerifiedFirstFactor verifyFirstFactor(AuthenticateUserCommand command, DeferredEffects effects) {
+    private FirstFactorResult verifyFirstFactor(AuthenticateUserCommand command, DeferredEffects effects) {
         User user = userRepository.findByEmail(command.getEmail())
             .orElseThrow(InvalidCredentialsException::new);
 
@@ -306,8 +299,21 @@ public class AuthenticateUserService implements AuthenticateUserUseCase {
                     resolvedUserId, AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress(), effects);
         }
 
-        if (layer1IsPassword && !passwordEncoder.matches(command.getPassword(), user.getPasswordHash())) {
-            throw new PasswordRejected(resolvedUserId);
+        if (layer1IsPassword) {
+            // SECURITY: reserve the attempt BEFORE the password is compared, as the MFA step
+            // does. The upsert locks the counter row until this transaction ends, so guesses
+            // sent at the same moment are compared one after the other and the sixth is refused
+            // with 423 before its comparison. SECURITY (defect K3): it is the PASSWORD factor's
+            // counter only; a password never touches another factor's strikes.
+            loginAccountStateGuard.reserveAttempt(
+                    resolvedUserId, AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress(), effects);
+            if (!passwordEncoder.matches(command.getPassword(), user.getPasswordHash())) {
+                return new RejectedPassword(loginAccountStateGuard.recordReservedFailure(
+                        resolvedUserId, AuthMethodType.PASSWORD, command.getEmail(), command.getIpAddress(), effects));
+            }
+            // Right password: give the reservation back while the row is still locked, so that
+            // parallel correct logins of one account never count as strikes against each other.
+            loginAccountStateGuard.releaseAttempt(resolvedUserId, AuthMethodType.PASSWORD);
         }
 
         // Verified password: record login metadata and clear the PASSWORD factor's

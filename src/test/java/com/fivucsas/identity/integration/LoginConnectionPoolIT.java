@@ -381,6 +381,30 @@ class LoginConnectionPoolIT {
         rateLimitService.resetRateLimit(LOOPBACK_IP, RateLimitService.RateLimitType.LOGIN);
     }
 
+    @Test
+    @DisplayName("execute_WhenTenParallelWrongPasswordsForOneAccount_ShouldStopAtTheLimitAndLock")
+    void execute_WhenTenParallelWrongPasswordsForOneAccount_ShouldStopAtTheLimitAndLock() throws Exception {
+        // Ten is what the LOGIN bucket allows one address per window; the lock is per account.
+        Tenant tenant = tenant("PoolPwdLock");
+        String email = users(tenant, "pwd-lock", 1).get(0);
+        List<String> guesses = java.util.stream.IntStream.range(0, 10).mapToObj(i -> "Wrong-Guess-" + i).toList();
+
+        List<HttpResponse<String>> responses = concurrently(guesses,
+                guess -> post("/login", Map.of("email", email, "password", guess)));
+
+        // Four wrong passwords, the fifth locks; the other five are refused before the comparison.
+        assertThat(responses).extracting(HttpResponse::statusCode)
+                .containsExactlyInAnyOrder(401, 401, 401, 401, 423, 423, 423, 423, 423, 423);
+        User user = userRepository.findByEmail(email).orElseThrow();
+        Map<String, Object> row = jdbcTemplate.queryForMap(
+                "select failed_attempts, locked_until from login_factor_attempts "
+                        + "where user_id = ? and auth_method = 'PASSWORD'", user.getId());
+        assertThat(((Number) row.get("failed_attempts")).intValue()).as("passwords compared").isEqualTo(5);
+        assertThat(row.get("locked_until")).isNotNull();
+        rateLimitService.resetRateLimit(LOOPBACK_IP, RateLimitService.RateLimitType.LOGIN);
+        assertThat(login(email).statusCode()).as("the right password is refused while locked").isEqualTo(423);
+    }
+
     @FunctionalInterface
     private interface Request {
         HttpResponse<String> send(String argument) throws Exception;
