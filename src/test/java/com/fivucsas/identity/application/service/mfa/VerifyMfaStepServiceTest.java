@@ -877,10 +877,9 @@ class VerifyMfaStepServiceTest {
             bio = org.mockito.Mockito.mock(com.fivucsas.identity.application.port.output.BiometricServicePort.class);
             com.fivucsas.identity.application.service.mfa.handler.FaceVerifyMfaStepHandler realFace =
                     new com.fivucsas.identity.application.service.mfa.handler.FaceVerifyMfaStepHandler(
-                            bio,
                             new com.fivucsas.identity.application.service.ClientSideEmbeddingPolicy(true, ""),
-                            new com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy("ENFORCE", ""),
-                            auditLogPort);
+                            new com.fivucsas.identity.application.service.liveness.FaceSampleCheck(bio,
+                                    new com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy("ENFORCE", ""), auditLogPort));
             enforcing = new VerifyMfaStepService(
                     List.of(passwordHandler, realFace),
                     mfaSessionRepository, userRepository, authFlowRepository,
@@ -1054,10 +1053,9 @@ class VerifyMfaStepServiceTest {
                             guard);
             com.fivucsas.identity.application.service.mfa.handler.FaceVerifyMfaStepHandler realFace =
                     new com.fivucsas.identity.application.service.mfa.handler.FaceVerifyMfaStepHandler(
-                            bio,
                             new com.fivucsas.identity.application.service.ClientSideEmbeddingPolicy(true, ""),
-                            new com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy("ENFORCE", ""),
-                            auditLogPort);
+                            new com.fivucsas.identity.application.service.liveness.FaceSampleCheck(bio,
+                                    new com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy("ENFORCE", ""), auditLogPort));
             VerifyMfaStepService puzzleThenFace = new VerifyMfaStepService(
                     List.of(realPuzzle, realFace),
                     mfaSessionRepository, userRepository, authFlowRepository,
@@ -1117,7 +1115,7 @@ class VerifyMfaStepServiceTest {
         }
 
         private VerifyMfaStepResponse faceImageAnsweredWith(UUID userId, MfaSession session, Map<String, Object> answer) {
-            AuthFlow flow = flowOf(session.getAuthFlowId(),
+            AuthFlow flow = flowOf(session.getFlowId(),
                     stepOf(1, AuthMethodType.PASSWORD),
                     stepOf(2, AuthMethodType.FACE));
             User user = userMock(userId);
