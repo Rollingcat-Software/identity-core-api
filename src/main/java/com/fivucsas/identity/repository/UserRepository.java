@@ -185,39 +185,62 @@ public interface UserRepository extends JpaRepository<User, UUID> {
     List<User> searchUsersByTenant(@Param("tenantId") UUID tenantId, @Param("query") String query);
 
     /**
-     * Finds users soft-deleted before the given cutoff — candidates for permanent
-     * purge under the 30-day retention window (GDPR Art. 17 / KVKK).
+     * The one definition of "due for the permanent purge" (GDPR Art. 17 / KVKK): marked
+     * deleted, and longer ago than the cutoff. A live or restored account has no mark.
      *
-     * @param cutoff users with {@code deletedAt < cutoff} are returned
-     * @param pageable pagination for batched purge
-     * @return page of purge-eligible users
+     * <p>The cast is needed for the waiting time to be exact: {@code deleted_at} has no time
+     * zone and is written with {@code NOW()} in the session's zone. Without it the cutoff is
+     * compared as UTC wall-clock time, and west of UTC an account would go hours too early.</p>
      */
-    // Native query bypasses the entity's @SQLRestriction("deleted_at IS NULL") so we
-    // can actually find soft-deleted rows for the 30-day purge window.
-    @Query(
-        value = "SELECT * FROM users u WHERE u.deleted_at IS NOT NULL AND u.deleted_at < :cutoff",
-        countQuery = "SELECT COUNT(*) FROM users u WHERE u.deleted_at IS NOT NULL AND u.deleted_at < :cutoff",
-        nativeQuery = true
-    )
-    Page<User> findPurgeCandidates(@Param("cutoff") Instant cutoff, Pageable pageable);
+    String PURGE_DUE = "u.deleted_at IS NOT NULL AND u.deleted_at < CAST(:cutoff AS timestamptz)";
 
     /**
-     * GDPR Art. 17 / KVKK hard-purge of a single user row.
+     * What a row must satisfy at the moment it is erased. An account whose status says
+     * ACTIVE although it is marked deleted contradicts itself, so it is never erased.
+     */
+    String PURGE_ALLOWED = PURGE_DUE + " AND u.status <> 'ACTIVE'";
+
+    /**
+     * Ids of the accounts that are due for the purge, longest deleted first. Native, because
+     * the entity's {@code @SQLRestriction("deleted_at IS NULL")} hides exactly these rows.
+     */
+    @Query(value = "SELECT u.id FROM users u WHERE " + PURGE_DUE + " ORDER BY u.deleted_at, u.id",
+            nativeQuery = true)
+    List<UUID> findPurgeCandidateIds(@Param("cutoff") Instant cutoff, Pageable pageable);
+
+    @Query(value = "SELECT COUNT(*) FROM users u WHERE " + PURGE_DUE, nativeQuery = true)
+    long countPurgeCandidates(@Param("cutoff") Instant cutoff);
+
+    /** What the audit entry of a purge records about the account. */
+    interface PurgeSnapshot {
+        String getEmail();
+
+        Instant getDeletedAt();
+    }
+
+    /**
+     * Locks one account for its purge, if it may still be purged now. Empty when it was
+     * restored or purged since the candidates were read, or when another transaction is
+     * changing it at this moment (SKIP LOCKED: it is left for the next run).
+     */
+    @Query(value = "SELECT u.email AS email, u.deleted_at AS deletedAt FROM users u "
+            + "WHERE u.id = :id AND " + PURGE_ALLOWED + " FOR UPDATE SKIP LOCKED",
+            nativeQuery = true)
+    Optional<PurgeSnapshot> lockForPurge(@Param("id") UUID id, @Param("cutoff") Instant cutoff);
+
+    /**
+     * Permanently deletes one account, and only one that may be purged: the condition is
+     * part of the statement, so no caller can erase a live account with it.
      *
-     * <p>Required because {@link User} carries {@link org.hibernate.annotations.SQLDelete @SQLDelete}
-     * which rewrites JPA delete()/deleteById() into a soft-delete UPDATE. Without this
-     * native escape hatch, {@code SoftDeletePurgeJob} would loop forever rereading the
-     * same already-soft-deleted rows.</p>
+     * <p>Native, because {@link User} carries {@link org.hibernate.annotations.SQLDelete @SQLDelete},
+     * which turns a JPA delete into the soft-delete UPDATE. The caller's transaction must have
+     * run {@code SET LOCAL app.allow_hard_delete = 'on'}, otherwise the V53 trigger refuses.</p>
      *
-     * <p>Caller must wrap the call in a transaction that runs
-     * {@code SET LOCAL app.allow_hard_delete = 'on'} first, otherwise the V53 BEFORE-DELETE
-     * trigger blocks the row removal.</p>
-     *
-     * @return rows affected (0 if id missing, 1 on success)
+     * @return rows deleted (0 or 1)
      */
     @Modifying
-    @Query(value = "DELETE FROM users WHERE id = :id", nativeQuery = true)
-    int hardDeleteById(@Param("id") UUID id);
+    @Query(value = "DELETE FROM users u WHERE u.id = :id AND " + PURGE_ALLOWED, nativeQuery = true)
+    int hardDeleteIfPurgeable(@Param("id") UUID id, @Param("cutoff") Instant cutoff);
 
     /**
      * Resolves the CANONICAL biometric enrollment for a person (identity) for a

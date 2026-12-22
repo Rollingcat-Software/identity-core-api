@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+### 2026-12-22 - Nightly purge: one transaction per account (GDPR Art. 17 / KVKK)
+
+- **Before:** `SoftDeletePurgeJob` deleted all due accounts of a night in one transaction. One account
+  that something still referenced rolled everything back, the run ended with an exception, and the
+  `USER_HARD_PURGED` audit entries written so far stayed although no account was gone.
+- **Now** each account has its own transaction. The template deletion order, the deletion and the audit
+  entry are committed together or not at all (`AuditLogPort.logUserHardPurged`, propagation MANDATORY).
+  An account that fails is rolled back, logged with the database's reason, counted (`failed`), and tried
+  again on the next run; it never affects another one.
+- **Only accounts that are due.** The condition is checked again under a row lock and is part of the
+  `DELETE` itself (`UserRepository.PURGE_ALLOWED`). Before, an account restored after the run had picked
+  its candidates was erased. An account marked deleted whose status is still `ACTIVE` contradicts itself:
+  it is skipped, logged and counted (`skipped`).
+- **Exact waiting time.** `users.deleted_at` has no time zone and is written with `NOW()`; the cutoff was
+  compared as UTC wall-clock time. Equal in production (UTC), hours too early in a zone west of UTC.
+- **Template deletion order.** The purge now makes an existing order due again
+  (`BiometricDeletionOutboxPort.enqueueFinal`). An order that had given up after 10 attempts was never
+  delivered, and one completed before the account was restored hid templates enrolled since.
+- The success entry carries the account id in `resource_id`; the application log no longer prints the
+  e-mail address of a purged account.
+- Unchanged: the `app.purge.softDelete.enabled` defaults and the 30 days.
+- **Before deploying where the switch is on:** the first run permanently deletes every due account that
+  nothing references. Check `DELETE /api/v1/admin/purge/dry-run` first.
+- Tests: `SoftDeletePurgeIT` runs on the migrated PostgreSQL schema and also pins what the schema does
+  with every reference to `users`, so a new one needs a decision.
+  `SoftDeletePurgeJobConcurrencyIT` (was `...Test`, a name no CI filter matched) now runs in CI too.
+
 ### 2026-11-30 - Fail-closed auth-flow lookup + passkey delete without enrollment row (security)
 
 - **Y1 — single-factor downgrade on auth-flow lookup failure.** After the password was verified,

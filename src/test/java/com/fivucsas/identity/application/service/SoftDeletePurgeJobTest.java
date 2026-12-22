@@ -1,263 +1,216 @@
 package com.fivucsas.identity.application.service;
 
 import com.fivucsas.identity.application.port.output.AuditLogPort;
-import com.fivucsas.identity.entity.User;
+import com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort;
+import com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort.Method;
+import com.fivucsas.identity.application.service.transaction.TransactionRunner;
 import com.fivucsas.identity.repository.UserRepository;
+import com.fivucsas.identity.repository.UserRepository.PurgeSnapshot;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.Query;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.data.domain.Page;
-import org.springframework.data.domain.PageImpl;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Pageable;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * Covers {@link SoftDeletePurgeJob}:
- *
- * <ul>
- *   <li>feature flag off → no-op (dry-run still returns the candidate list so operators
- *       can preview before enabling)</li>
- *   <li>feature flag on → purges users older than 30 days</li>
- *   <li>users within 30-day window are not candidates</li>
- *   <li>dry-run returns candidate count without mutating rows</li>
- *   <li>scheduled entry point respects feature flag</li>
- *   <li>USER_HARD_PURGED audit event emitted per deletion</li>
- * </ul>
+ * The flow of {@link SoftDeletePurgeJob}: the feature flag, one transaction per account, what
+ * is counted, and the dry run. What the database does is proven by {@code SoftDeletePurgeIT}.
  */
 @ExtendWith(MockitoExtension.class)
 @DisplayName("SoftDeletePurgeJob Tests (GDPR Art. 17)")
 class SoftDeletePurgeJobTest {
 
+    private static final Instant DELETED_AT = Instant.parse("2026-01-02T03:04:05Z");
+
     @Mock private UserRepository userRepository;
     @Mock private AuditLogPort auditLogPort;
-    @Mock private com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort biometricDeletionOutbox;
+    @Mock private BiometricDeletionOutboxPort biometricDeletionOutbox;
+    @Mock private PlatformTransactionManager transactionManager;
     @Mock private EntityManager entityManager;
-    @Mock private org.springframework.transaction.PlatformTransactionManager transactionManager;
     @Mock private Query query;
 
-    @InjectMocks
     private SoftDeletePurgeJob job;
 
     @BeforeEach
-    void resetFlag() {
-        // Default: disabled, matches app.purge.softDelete.enabled=false in application.yml
-        ReflectionTestUtils.setField(job, "enabled", false);
-        // EntityManager is used by purgeBatch() to set the V53 trigger bypass GUC
-        // (`SET LOCAL app.allow_hard_delete = 'on'`). @InjectMocks does not populate
-        // @PersistenceContext-annotated fields, so wire it explicitly via reflection.
-        // Stub leniently — only the enabled path actually calls it, and Mockito
-        // strict-stubbing would otherwise complain.
+    void setUp() {
+        job = new SoftDeletePurgeJob(userRepository, auditLogPort, biometricDeletionOutbox,
+                new TransactionRunner(transactionManager));
         ReflectionTestUtils.setField(job, "entityManager", entityManager);
-        org.mockito.Mockito.lenient().when(entityManager.createNativeQuery(anyString())).thenReturn(query);
-        org.mockito.Mockito.lenient().when(query.executeUpdate()).thenReturn(0);
+        ReflectionTestUtils.setField(job, "enabled", true);
+        lenient().when(entityManager.createNativeQuery(anyString())).thenReturn(query);
+        lenient().when(transactionManager.getTransaction(any())).thenAnswer(i -> new SimpleTransactionStatus());
     }
 
-    // ── feature flag off ────────────────────────────────────────────────
-
     @Test
-    @DisplayName("purge() with feature flag disabled is a no-op and skips repository")
-    void purge_disabled_isNoOp() {
+    @DisplayName("the flag is off: neither purge() nor the schedule looks at a single account")
+    void purge_WhenDisabled_ShouldDoNothing() {
+        ReflectionTestUtils.setField(job, "enabled", false);
+
         SoftDeletePurgeJob.PurgeResult result = job.purge();
-
-        assertThat(result.purged()).isZero();
-        assertThat(result.purgedIds()).isEmpty();
-        verify(userRepository, never()).findPurgeCandidates(any(), any());
-        verify(userRepository, never()).delete(any());
-        verify(auditLogPort, never()).logSecurityEvent(any(), eq("USER_HARD_PURGED"), any(), any());
-    }
-
-    @Test
-    @DisplayName("runScheduled() skips entirely when feature flag is disabled")
-    void runScheduled_disabled_skips() {
         job.runScheduled();
-        verify(userRepository, never()).findPurgeCandidates(any(), any());
+
+        assertThat(result.purged()).isZero();
+        verifyNoInteractions(userRepository, auditLogPort, biometricDeletionOutbox, transactionManager);
     }
 
-    // ── feature flag on ─────────────────────────────────────────────────
-
     @Test
-    @DisplayName("purge() deletes users soft-deleted more than 30 days ago and emits audit")
-    void purge_enabled_deletesOldUsers() {
-        ReflectionTestUtils.setField(job, "enabled", true);
-
-        User oldUser = User.builder()
-            .id(UUID.randomUUID())
-            .email("old@example.com")
-            .passwordHash("$2a$10$hash")
-            .firstName("Old")
-            .lastName("Gone")
-            .build();
-        oldUser.softDelete();
-        // Backdate deletedAt to 40 days ago via reflection (no public setter)
-        ReflectionTestUtils.setField(oldUser, "deletedAt",
-            Instant.now().minus(Duration.ofDays(40)));
-
-        when(userRepository.findPurgeCandidates(any(), any(Pageable.class)))
-            .thenReturn(new PageImpl<>(List.of(oldUser)))
-            .thenReturn(Page.empty());
-        when(userRepository.hardDeleteById(oldUser.getId())).thenReturn(1);
+    @DisplayName("order, deletion and audit entry of an account happen in this order in its own transaction")
+    void purge_WhenAnAccountIsDue_ShouldDeleteItAndAuditItInOneTransaction() {
+        UUID account = candidates(1).get(0);
 
         SoftDeletePurgeJob.PurgeResult result = job.purge();
 
-        assertThat(result.purged()).isEqualTo(1);
-        assertThat(result.purgedIds()).containsExactly(oldUser.getId());
-        // Each batch must run in its own transaction (a self-invoked @Transactional method
-        // runs with none, which failed in production with TransactionRequiredException).
-        verify(transactionManager).getTransaction(any());
-        // Native hard-delete bypasses @SQLDelete (which would otherwise loop forever
-        // re-stamping the same soft-deleted rows). See UserRepository.hardDeleteById.
-        verify(userRepository).hardDeleteById(oldUser.getId());
-        verify(userRepository, never()).delete(any());
-        // Biometric templates live in bio: deletion intent enqueued (idempotently)
-        // BEFORE the identity row is hard-deleted.
-        var inOrder = org.mockito.Mockito.inOrder(biometricDeletionOutbox, userRepository);
-        inOrder.verify(biometricDeletionOutbox).enqueue(oldUser.getId(),
-            com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort.Method.FACE);
-        inOrder.verify(userRepository).hardDeleteById(oldUser.getId());
-        verify(biometricDeletionOutbox).enqueue(oldUser.getId(),
-            com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort.Method.VOICE);
-        verify(auditLogPort).logSecurityEvent(
-            any(),  // actor=null for system scheduler
-            eq("USER_HARD_PURGED"),
-            any(),
-            anyString());
+        assertThat(result.purgedIds()).containsExactly(account);
+        var inOrder = inOrder(transactionManager, userRepository, biometricDeletionOutbox, entityManager, auditLogPort);
+        inOrder.verify(transactionManager).getTransaction(argThat(d ->
+                d.getPropagationBehavior() == TransactionDefinition.PROPAGATION_REQUIRES_NEW));
+        inOrder.verify(userRepository).lockForPurge(eq(account), any());
+        inOrder.verify(biometricDeletionOutbox).enqueueFinal(account, Method.FACE);
+        inOrder.verify(biometricDeletionOutbox).enqueueFinal(account, Method.VOICE);
+        inOrder.verify(entityManager).createNativeQuery("SET LOCAL app.allow_hard_delete = 'on'");
+        inOrder.verify(userRepository).hardDeleteIfPurgeable(eq(account), any());
+        inOrder.verify(auditLogPort).logUserHardPurged(eq(account.toString()),
+                eq("userId=" + account + ", email=gone@example.test, deletedAt=" + DELETED_AT));
+        inOrder.verify(transactionManager).commit(any());
     }
 
     @Test
-    @DisplayName("purge() does NOT re-discover the same row across cycles (no infinite loop)")
-    void purge_doesNotInfiniteLoopOnSameSoftDeletedRow() {
-        ReflectionTestUtils.setField(job, "enabled", true);
+    @DisplayName("the waiting time is 30 days, in the query, the lock and the deletion")
+    void purge_WhenItRuns_ShouldUseOneCutoffThirtyDaysAgo() {
+        UUID account = candidates(1).get(0);
 
-        UUID userId = UUID.randomUUID();
-        User oldUser = User.builder()
-            .id(userId)
-            .email("loop@example.com")
-            .passwordHash("$2a$10$hash")
-            .firstName("Loop")
-            .lastName("Guard")
-            .build();
-        oldUser.softDelete();
-        ReflectionTestUtils.setField(oldUser, "deletedAt",
-            Instant.now().minus(Duration.ofDays(40)));
+        Instant cutoff = job.purge().cutoff();
 
-        // First page returns the candidate, then empty — simulates the row being
-        // hard-deleted out of the candidate set on the next call.
-        when(userRepository.findPurgeCandidates(any(), any(Pageable.class)))
-            .thenReturn(new PageImpl<>(List.of(oldUser)))
-            .thenReturn(Page.empty());
-        when(userRepository.hardDeleteById(userId)).thenReturn(1);
+        assertThat(cutoff).isCloseTo(Instant.now().minus(Duration.ofDays(30)), within(1, ChronoUnit.MINUTES));
+        verify(userRepository).findPurgeCandidateIds(eq(cutoff), any(Pageable.class));
+        verify(userRepository).lockForPurge(account, cutoff);
+        verify(userRepository).hardDeleteIfPurgeable(account, cutoff);
+    }
+
+    @Test
+    @DisplayName("more failing accounts than an old batch held do not keep the later ones from their turn")
+    void purge_WhenManyAccountsFail_ShouldRollBackEachAndPurgeTheRest() {
+        List<UUID> accounts = candidates(152);
+        List<UUID> failing = accounts.subList(0, 150);
+        when(userRepository.hardDeleteIfPurgeable(argThat(failing::contains), any()))
+                .thenThrow(new DataIntegrityViolationException("still referenced"));
 
         SoftDeletePurgeJob.PurgeResult result = job.purge();
 
-        // hardDeleteById called exactly once — no soft-delete rewrite recurrence.
-        verify(userRepository, times(1)).hardDeleteById(userId);
-        assertThat(result.purged()).isEqualTo(1);
+        assertThat(result.purgedIds()).containsExactlyElementsOf(accounts.subList(150, 152));
+        assertThat(result.failed()).isEqualTo(150);
+        assertThat(result.skipped()).isZero();
+        verify(transactionManager, times(152)).getTransaction(any());
+        verify(transactionManager, times(150)).rollback(any());
+        verify(transactionManager, times(2)).commit(any());
+        verify(auditLogPort, times(2)).logUserHardPurged(anyString(), anyString());
     }
 
     @Test
-    @DisplayName("purge() ignores users soft-deleted within the 30-day window (repository responsibility)")
-    void purge_enabled_skipsRecentlyDeleted() {
-        ReflectionTestUtils.setField(job, "enabled", true);
-
-        // Repository enforces the cutoff in its JPQL query; when nothing matches,
-        // the job does nothing — no deletes, no audit events.
-        when(userRepository.findPurgeCandidates(any(), any(Pageable.class)))
-            .thenReturn(Page.empty());
+    @DisplayName("a commit that fails counts as failed, not as purged")
+    void purge_WhenTheCommitFails_ShouldCountItAsFailed() {
+        candidates(1);
+        org.mockito.Mockito.doThrow(new DataIntegrityViolationException("audit entry refused"))
+                .when(transactionManager).commit(any());
 
         SoftDeletePurgeJob.PurgeResult result = job.purge();
 
         assertThat(result.purged()).isZero();
-        verify(userRepository, never()).delete(any());
-        verify(auditLogPort, never()).logSecurityEvent(any(), eq("USER_HARD_PURGED"), any(), any());
+        assertThat(result.failed()).isEqualTo(1);
     }
 
     @Test
-    @DisplayName("purge() stops once a short batch (<BATCH_SIZE) is returned")
-    void purge_stopsAfterShortBatch() {
-        ReflectionTestUtils.setField(job, "enabled", true);
-
-        User u1 = buildPurgeCandidate();
-        User u2 = buildPurgeCandidate();
-        // First call returns 2 users (< batch size of 100) → job exits after first batch.
-        when(userRepository.findPurgeCandidates(any(), any(Pageable.class)))
-            .thenReturn(new PageImpl<>(List.of(u1, u2)));
-        // Hard delete returns 1 row affected for both candidates.
-        when(userRepository.hardDeleteById(any(UUID.class))).thenReturn(1);
+    @DisplayName("an account that may not be purged any more is skipped before anything is written")
+    void purge_WhenAnAccountIsNoLongerPurgeable_ShouldSkipItWithoutWriting() {
+        UUID account = candidates(1).get(0);
+        when(userRepository.lockForPurge(eq(account), any())).thenReturn(Optional.empty());
 
         SoftDeletePurgeJob.PurgeResult result = job.purge();
 
-        assertThat(result.purged()).isEqualTo(2);
-        verify(userRepository, times(1)).findPurgeCandidates(any(), any(Pageable.class));
-        verify(auditLogPort, times(2))
-            .logSecurityEvent(any(), eq("USER_HARD_PURGED"), any(), anyString());
-    }
-
-    // ── dry-run ─────────────────────────────────────────────────────────
-
-    @Test
-    @DisplayName("dryRun() returns candidate IDs without deleting rows (feature flag ignored)")
-    void dryRun_returnsCandidatesWithoutDeleting() {
-        // Feature flag stays false — dry-run must work for operators before enabling
-        User cand = buildPurgeCandidate();
-        Page<User> page = new PageImpl<>(List.of(cand), Pageable.ofSize(1000), 1);
-        when(userRepository.findPurgeCandidates(any(), any(Pageable.class))).thenReturn(page);
-
-        SoftDeletePurgeJob.DryRunResult result = job.dryRun();
-
-        assertThat(result.candidateCount()).isEqualTo(1);
-        assertThat(result.candidateIds()).containsExactly(cand.getId());
-        verify(userRepository, never()).delete(any());
-        verify(auditLogPort, never()).logSecurityEvent(any(), eq("USER_HARD_PURGED"), any(), any());
+        assertThat(result.purged()).isZero();
+        assertThat(result.skipped()).isEqualTo(1);
+        assertThat(result.failed()).isZero();
+        verify(userRepository, never()).hardDeleteIfPurgeable(any(), any());
+        verifyNoInteractions(biometricDeletionOutbox, auditLogPort);
     }
 
     @Test
-    @DisplayName("dryRun() reports the correct count when multiple candidates exist")
-    void dryRun_reportsCount() {
-        User c1 = buildPurgeCandidate();
-        User c2 = buildPurgeCandidate();
-        User c3 = buildPurgeCandidate();
-        Page<User> page = new PageImpl<>(List.of(c1, c2, c3), Pageable.ofSize(1000), 3);
-        when(userRepository.findPurgeCandidates(any(), any(Pageable.class))).thenReturn(page);
+    @DisplayName("a deletion that removes no row is an error and is rolled back")
+    void purge_WhenTheDeletionRemovesNoRow_ShouldRollBack() {
+        UUID account = candidates(1).get(0);
+        when(userRepository.hardDeleteIfPurgeable(eq(account), any())).thenReturn(0);
+
+        assertThat(job.purge().failed()).isEqualTo(1);
+
+        verify(transactionManager).rollback(any());
+        verifyNoInteractions(auditLogPort);
+    }
+
+    @Test
+    @DisplayName("the dry run lists and counts the candidates, ignores the flag and changes nothing")
+    void dryRun_WhenDisabled_ShouldListCandidatesWithoutDeleting() {
+        ReflectionTestUtils.setField(job, "enabled", false);
+        List<UUID> ids = List.of(UUID.randomUUID(), UUID.randomUUID());
+        ArgumentCaptor<Pageable> limit = ArgumentCaptor.forClass(Pageable.class);
+        when(userRepository.findPurgeCandidateIds(any(), limit.capture())).thenReturn(ids);
+        when(userRepository.countPurgeCandidates(any())).thenReturn(1234L);
 
         SoftDeletePurgeJob.DryRunResult result = job.dryRun();
 
-        assertThat(result.candidateCount()).isEqualTo(3);
-        assertThat(result.candidateIds()).hasSize(3);
+        assertThat(result.candidateIds()).isEqualTo(ids);
+        assertThat(result.candidateCount()).isEqualTo(1234);
+        assertThat(limit.getValue().getPageSize()).isEqualTo(1000);
+        verify(userRepository, never()).hardDeleteIfPurgeable(any(), any());
+        verifyNoInteractions(auditLogPort, biometricDeletionOutbox);
     }
 
-    // ── helpers ─────────────────────────────────────────────────────────
+    /** {@code n} accounts that are due and that the database deletes, unless a test says otherwise. */
+    private List<UUID> candidates(int n) {
+        List<UUID> ids = java.util.stream.Stream.generate(UUID::randomUUID).limit(n).toList();
+        when(userRepository.findPurgeCandidateIds(any(), any(Pageable.class))).thenReturn(ids);
+        lenient().when(userRepository.lockForPurge(any(), any())).thenReturn(Optional.of(new PurgeSnapshot() {
+            @Override
+            public String getEmail() {
+                return "gone@example.test";
+            }
 
-    private User buildPurgeCandidate() {
-        User u = User.builder()
-            .id(UUID.randomUUID())
-            .email("purge-me@example.com")
-            .passwordHash("$2a$10$hash")
-            .firstName("Purge")
-            .lastName("Me")
-            .build();
-        u.softDelete();
-        ReflectionTestUtils.setField(u, "deletedAt",
-            Instant.now().minus(Duration.ofDays(45)));
-        return u;
+            @Override
+            public Instant getDeletedAt() {
+                return DELETED_AT;
+            }
+        }));
+        lenient().when(userRepository.hardDeleteIfPurgeable(any(), any())).thenReturn(1);
+        return ids;
     }
 }

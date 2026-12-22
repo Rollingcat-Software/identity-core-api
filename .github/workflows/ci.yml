@@ -166,7 +166,8 @@ jobs:
             IdentityBackfillIT \
             RoleUnificationBackfillIT \
             BiometricEnrollmentTenantResolverIT \
-            LoginConnectionPoolIT
+            LoginConnectionPoolIT \
+            SoftDeletePurgeIT
 
       - name: Upload surefire reports on failure
         if: failure()

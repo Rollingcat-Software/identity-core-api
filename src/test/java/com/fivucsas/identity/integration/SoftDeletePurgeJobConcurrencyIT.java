@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>Validates V51 + {@code @SchedulerLock} on {@code runScheduled()}: two
  * concurrent calls must produce exactly one purge cycle. Also exercises the
- * V53 BEFORE-DELETE trigger bypass inside {@link SoftDeletePurgeJob#purgeBatch}
+ * V53 BEFORE-DELETE trigger bypass inside {@link SoftDeletePurgeJob#purge}
  * (a missing {@code SET LOCAL app.allow_hard_delete='on'} would surface as
  * {@code purged == 0} on the second test).</p>
  */
@@ -49,7 +49,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 })
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @DisplayName("F9 — SoftDeletePurgeJob ShedLock concurrency")
-class SoftDeletePurgeJobConcurrencyTest {
+class SoftDeletePurgeJobConcurrencyIT {
 
     @Container
     static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine")
@@ -90,7 +90,7 @@ class SoftDeletePurgeJobConcurrencyTest {
 
     @AfterEach
     void cleanup() {
-        // SoftDeletePurgeJob.purgeBatch sets app.allow_hard_delete; do likewise here for cleanup.
+        // SoftDeletePurgeJob sets app.allow_hard_delete; do likewise here for cleanup.
         jdbc.execute("BEGIN");
         try {
             jdbc.execute("SET LOCAL app.allow_hard_delete = 'on'");
@@ -162,10 +162,10 @@ class SoftDeletePurgeJobConcurrencyTest {
     }
 
     @Test
-    @DisplayName("V53 BEFORE-DELETE trigger bypass active inside purgeBatch — hard-delete succeeds")
-    void hardDeleteBypass_isHonoredInsidePurgeBatch() {
+    @DisplayName("V53 BEFORE-DELETE trigger bypass active inside the purge — hard-delete succeeds")
+    void hardDeleteBypass_isHonoredInsideThePurge() {
         // Sanity-check the bypass: invoke purge() directly (no contention) and assert
-        // both users are gone. If purgeBatch forgets the SET LOCAL, V53 raises restrict_violation
+        // both users are gone. If the job forgets the SET LOCAL, V53 raises restrict_violation
         // and the per-user catch logs an error, leaving rows in place.
         SoftDeletePurgeJob.PurgeResult result = purgeJob.purge();
 

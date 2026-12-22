@@ -32,6 +32,14 @@ public interface BiometricDeletionOutboxPort {
      */
     boolean enqueue(UUID userId, Method method);
 
+    /**
+     * Records the final deletion order of an account that is purged for good. Unlike
+     * {@link #enqueue} it makes an existing order due again: one that gave up during a long
+     * outage would otherwise never be delivered, and one completed before the account was
+     * restored says nothing about templates enrolled since. Deleting twice is harmless.
+     */
+    void enqueueFinal(UUID userId, Method method);
+
     /** Pending rows that are due ({@code next_attempt_at} null or &lt;= now) with attempts below the cap. */
     List<PendingDeletion> findDue(Instant now, int maxAttempts, int limit);
 

@@ -125,6 +125,17 @@ public class AuditLogAdapter implements AuditLogPort {
                 Map.of("details", details != null ? details : ""));
     }
 
+    /**
+     * MANDATORY, unlike the other events: a REQUIRES_NEW entry would survive the rollback of
+     * the deletion it reports. A failed write marks the shared transaction rollback-only.
+     */
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void logUserHardPurged(String userId, String details) {
+        saveAuditLogWithActorAndResource("USER_HARD_PURGED", "SECURITY", null, userId,
+                true, null, null, Map.of("details", details), null);
+    }
+
     @Override
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void logTenantManagementEvent(String actorUserId, String eventType,
