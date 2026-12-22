@@ -40,6 +40,7 @@ public class FaceLivenessReportAdapter implements FaceLivenessReportPort {
     private static final String SQL = """
             WITH decision AS (
                 SELECT a.tenant_id,
+                       a.action,
                        COALESCE(a.user_id, a.resource_id) AS person,
                        ((a.created_at::timestamptz) AT TIME ZONE :zone)::date AS day,
                        a.metadata->>'%1$s' AS flow,
@@ -72,7 +73,9 @@ public class FaceLivenessReportAdapter implements FaceLivenessReportPort {
                        COUNT(*) FILTER (WHERE flow = :enrollment AND outcome = :accepted AND no_proof)
                                                                                            AS enroll_without,
                        COUNT(*) FILTER (WHERE flow = :enrollment AND outcome = :asked)     AS enroll_refused,
-                       COUNT(*) FILTER (WHERE outcome IS NULL)                             AS without_outcome
+                       COUNT(*) FILTER (WHERE outcome IS NULL)                             AS without_outcome,
+                       COUNT(*) FILTER (WHERE is_accepted AND no_proof AND action IN (:pictures))
+                                                                                           AS pictures_without
                   FROM sorted
                  GROUP BY GROUPING SETS ((tenant_id, day, person), (tenant_id, person))
             )
@@ -90,7 +93,8 @@ public class FaceLivenessReportAdapter implements FaceLivenessReportPort {
                    COUNT(*) FILTER (WHERE asked > 0 AND accepted = 0)    AS users_not_signed_in,
                    SUM(enroll_without)       AS enroll_without,
                    SUM(enroll_refused)       AS enroll_refused,
-                   SUM(without_outcome)      AS without_outcome
+                   SUM(without_outcome)      AS without_outcome,
+                   SUM(pictures_without)     AS pictures_without
               FROM per_person p
               LEFT JOIN tenants t ON t.id = p.tenant_id
              GROUP BY p.tenant_id, t.name, p.day
@@ -99,6 +103,8 @@ public class FaceLivenessReportAdapter implements FaceLivenessReportPort {
             FaceLivenessDecision.KEY_EVIDENCE, FaceLivenessDecision.KEY_CLIENT);
 
     private static final List<String> ACTIONS = Arrays.stream(Event.values()).map(Enum::name).toList();
+    private static final List<String> PICTURES =
+            List.of(Event.FACE_IMAGE_CHECKED.name(), Event.FACE_EMBEDDING_REROUTED_TO_IMAGE.name());
 
     private final NamedParameterJdbcTemplate jdbc;
 
@@ -107,6 +113,7 @@ public class FaceLivenessReportAdapter implements FaceLivenessReportPort {
     public List<Row> count(UUID tenantId, Instant from, Instant to, ZoneId zone) {
         MapSqlParameterSource params = new MapSqlParameterSource()
                 .addValue("actions", ACTIONS)
+                .addValue("pictures", PICTURES)
                 .addValue("from", from.atOffset(ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE)
                 .addValue("to", to.atOffset(ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE)
                 .addValue("tenant", tenantId != null ? tenantId.toString() : null, Types.VARCHAR)
@@ -130,6 +137,7 @@ public class FaceLivenessReportAdapter implements FaceLivenessReportPort {
                         rs.getLong("users_without"), rs.getLong("users_without_app"), rs.getLong("checks_without"),
                         rs.getLong("not_matched"), rs.getLong("liveness_refused"), rs.getLong("unavailable"),
                         rs.getLong("users_asked"), rs.getLong("users_not_signed_in"),
-                        rs.getLong("enroll_without"), rs.getLong("enroll_refused"), rs.getLong("without_outcome")));
+                        rs.getLong("enroll_without"), rs.getLong("enroll_refused"), rs.getLong("without_outcome"),
+                        rs.getLong("pictures_without")));
     }
 }

@@ -1,9 +1,8 @@
 package com.fivucsas.identity.application.service.mfa.handler;
 
-import com.fivucsas.identity.application.port.output.AuditLogPort;
-import com.fivucsas.identity.application.port.output.BiometricServicePort;
 import com.fivucsas.identity.application.service.ClientSideEmbeddingPolicy;
-import com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy;
+import com.fivucsas.identity.application.service.liveness.FaceSampleCheck;
+import com.fivucsas.identity.application.service.liveness.FaceSampleCheck.Attempt;
 import com.fivucsas.identity.application.service.liveness.FaceVerdict;
 import com.fivucsas.identity.application.service.mfa.LivenessEmbeddingDigest;
 import com.fivucsas.identity.application.service.mfa.MfaFailureNotice;
@@ -11,41 +10,27 @@ import com.fivucsas.identity.application.service.mfa.MfaFailureReasons;
 import com.fivucsas.identity.application.service.mfa.MfaStepResult;
 import com.fivucsas.identity.application.service.mfa.VerifyMfaStepHandler;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
-import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision;
 import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Event;
-import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Evidence;
-import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Flow;
-import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Outcome;
 import com.fivucsas.identity.entity.MfaSession;
 import com.fivucsas.identity.entity.User;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
-import org.springframework.web.multipart.MultipartFile;
 
-import java.io.ByteArrayInputStream;
-import java.io.InputStream;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.function.Supplier;
 
 @Component
 @RequiredArgsConstructor
-@Slf4j
 public class FaceVerifyMfaStepHandler implements VerifyMfaStepHandler {
 
-    private final BiometricServicePort biometricService;
     // Phase 5 (sub-project A): gates the client-side-embedding path. Default OFF
-    // means the legacy image path below is byte-identical to before.
+    // means the image path only.
     private final ClientSideEmbeddingPolicy clientSideEmbeddingPolicy;
-    // Gap Ü2: what to do with an embedding FACE factor that has no liveness
-    // factor (PUZZLE) before it. Default AUDIT = unchanged behaviour + audit.
-    private final FaceEmbeddingLivenessPolicy livenessPolicy;
-    private final AuditLogPort auditLogPort;
+    // Gap Ü2: checks the sample, applies the tenant's liveness mode and records the decision.
+    private final FaceSampleCheck faceSampleCheck;
 
     /** Non-terminal status asking the client to re-send the step with an image. */
     public static final String STATUS_FACE_IMAGE_REQUIRED = "FACE_IMAGE_REQUIRED";
@@ -127,76 +112,32 @@ public class FaceVerifyMfaStepHandler implements VerifyMfaStepHandler {
         List<Double> embedding = extractEmbedding(data.get("embedding"));
         boolean embeddingPathEnabled =
                 clientSideEmbeddingPolicy.isEnabledForTenant(session.getTenantId());
-        Attempt attempt = new Attempt(session, userId, livenessPolicy.modeFor(session.getTenantId()));
+        Attempt attempt = new Attempt(session.getTenantId(), userId,
+                session.getCurrentStep() + "/" + session.getTotalSteps(),
+                session.getIpAddress(), session.getUserAgent());
         String image = imageOf(data);
         if (embeddingPathEnabled && embedding != null && !embedding.isEmpty()) {
             Pairing pairing = pairingOf(session, embedding);
-            if (pairing != Pairing.PAIRED && attempt.enforced()) {
-                if (image != null) {
-                    return verifyImage(attempt, Event.FACE_EMBEDDING_REROUTED_TO_IMAGE, pairing, image);
-                }
-                record(attempt, Event.FACE_IMAGE_REQUIRED, pairing, Evidence.NONE, Outcome.IMAGE_REQUESTED);
-                return MfaStepResult.challenge(imageRequiredBody(session));
+            boolean paired = pairing == Pairing.PAIRED;
+            if (paired || !faceSampleCheck.enforced(session.getTenantId())) {
+                return result(faceSampleCheck.embedding(attempt, paired, pairing.name(), embedding));
             }
-            return verifyEmbedding(attempt, pairing, embedding);
+            if (image != null) {
+                return result(faceSampleCheck.picture(
+                        attempt, Event.FACE_EMBEDDING_REROUTED_TO_IMAGE, pairing.name(), image));
+            }
+            faceSampleCheck.pictureRequested(attempt, pairing.name());
+            return MfaStepResult.challenge(imageRequiredBody(session));
         }
 
         if (image == null) {
             return MfaStepResult.fail(MfaFailureReasons.MISSING_FACE_IMAGE);
         }
-        return verifyImage(attempt, Event.FACE_IMAGE_CHECKED, null, image);
+        return result(faceSampleCheck.picture(attempt, image));
     }
 
-    /** One FACE submission and the policy mode that applies to it. */
-    private record Attempt(MfaSession session, UUID userId, FaceEmbeddingLivenessPolicy.Mode mode) {
-        boolean enforced() {
-            return mode == FaceEmbeddingLivenessPolicy.Mode.ENFORCE;
-        }
-    }
-
-    private MfaStepResult verifyEmbedding(Attempt attempt, Pairing pairing, List<Double> embedding) {
-        boolean paired = pairing == Pairing.PAIRED;
-        Event event = paired ? Event.FACE_EMBEDDING_PAIRED : Event.FACE_EMBEDDING_UNPAIRED;
-        UUID tenantId = attempt.session().getTenantId();
-        FaceVerdict verdict = ask(attempt, event, pairing, () -> biometricService.verifyEmbedding(
-                tenantId != null ? tenantId.toString() : null, attempt.userId(), embedding));
-        return conclude(attempt, event, pairing, verdict,
-                paired ? Evidence.ATTESTED_PUZZLE : Evidence.NONE);
-    }
-
-    /** The image path: bio /verify runs passive PAD on the frame, then matches. */
-    private MfaStepResult verifyImage(Attempt attempt, Event event, Pairing pairing, String image) {
-        byte[] bytes = Base64.getDecoder().decode(
-                image.contains(",") ? image.substring(image.indexOf(",") + 1) : image);
-        MultipartFile faceFile = new InMemoryFaceImage(bytes);
-
-        FaceVerdict verdict = ask(attempt, event, pairing,
-                () -> biometricService.verifyFace(attempt.userId(), faceFile));
-        if (attempt.enforced()) {
-            verdict = verdict.requirePhotoCheck();
-        }
-        return conclude(attempt, event, pairing, verdict, verdict.evidence());
-    }
-
-    /** Asks the processor; a call that throws is recorded as unavailable and stays an error. */
-    private FaceVerdict ask(Attempt attempt, Event event, Pairing pairing, Supplier<Map<String, Object>> call) {
-        try {
-            return FaceVerdict.of(call.get());
-        } catch (RuntimeException e) {
-            record(attempt, event, pairing, Evidence.NONE, Outcome.UNAVAILABLE);
-            throw e;
-        }
-    }
-
-    private MfaStepResult conclude(Attempt attempt, Event event, Pairing pairing,
-                                   FaceVerdict verdict, Evidence evidence) {
-        record(attempt, event, pairing, evidence, verdict.outcome());
-        if (verdict.accepted()) {
-            return MfaStepResult.ok();
-        }
-        log.warn("AUDIT: MFA face step refused ({}): {} — userId={}",
-                event, verdict.failureReason(), attempt.userId());
-        return MfaStepResult.fail(verdict.failureReason());
+    private static MfaStepResult result(FaceVerdict verdict) {
+        return verdict.accepted() ? MfaStepResult.ok() : MfaStepResult.fail(verdict.failureReason());
     }
 
     private static String imageOf(Map<String, Object> data) {
@@ -216,26 +157,6 @@ public class FaceVerifyMfaStepHandler implements VerifyMfaStepHandler {
         body.put("totalSteps", session.getTotalSteps());
         body.put("message", MfaFailureNotice.IMAGE_REQUIRED_MESSAGE);
         return body;
-    }
-
-    /**
-     * Best-effort audit row (never the image or the embedding). An audit failure must
-     * never change the login outcome. OFF records nothing.
-     */
-    private void record(Attempt attempt, Event event, Pairing pairing, Evidence evidence, Outcome outcome) {
-        if (attempt.mode() == FaceEmbeddingLivenessPolicy.Mode.OFF) {
-            return;
-        }
-        MfaSession session = attempt.session();
-        try {
-            auditLogPort.logFaceLivenessDecision(new FaceLivenessDecision(
-                    session.getTenantId(), attempt.userId(), event, Flow.SIGN_IN, attempt.mode().name(),
-                    evidence, outcome, pairing != null ? pairing.name() : null,
-                    session.getCurrentStep() + "/" + session.getTotalSteps(),
-                    session.getIpAddress(), session.getUserAgent()));
-        } catch (RuntimeException e) {
-            log.warn("Failed to write {} audit event for userId={}: {}", event, attempt.userId(), e.getMessage());
-        }
     }
 
     /**
@@ -261,18 +182,5 @@ public class FaceVerifyMfaStepHandler implements VerifyMfaStepHandler {
             }
         }
         return out;
-    }
-
-    private record InMemoryFaceImage(byte[] bytes) implements MultipartFile {
-        @Override public String getName() { return "file"; }
-        @Override public String getOriginalFilename() { return "face.jpg"; }
-        @Override public String getContentType() { return "image/jpeg"; }
-        @Override public boolean isEmpty() { return bytes.length == 0; }
-        @Override public long getSize() { return bytes.length; }
-        @Override public byte[] getBytes() { return bytes; }
-        @Override public InputStream getInputStream() { return new ByteArrayInputStream(bytes); }
-        @Override public void transferTo(java.io.File dest) throws java.io.IOException {
-            java.nio.file.Files.write(dest.toPath(), bytes);
-        }
     }
 }

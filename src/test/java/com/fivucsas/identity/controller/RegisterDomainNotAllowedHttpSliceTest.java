@@ -123,6 +123,7 @@ class RegisterDomainNotAllowedHttpSliceTest {
     @MockBean private AuthFlowRepositoryPort authFlowRepository;
     @MockBean private TotpService totpService;
     @MockBean private BiometricServicePort biometricService;
+    @MockBean private com.fivucsas.identity.application.service.liveness.FaceSampleCheck faceSampleCheck;
     @MockBean private WebAuthnService webAuthnService;
     @MockBean private TokenGenerationPort tokenGenerator;
     @MockBean private RefreshTokenService refreshTokenService;

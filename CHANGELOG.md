@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### 2026-12-22 - Face liveness: measure every decision, then enforce per tenant
+
+- Every face sign-in check in AUDIT and ENFORCE writes one audit row **after** the outcome is
+  known (`FaceLivenessDecision`: flow, mode, evidence, outcome, client kind; no picture,
+  embedding or score). Before, a row was written before matching, so a stranger who did not
+  match looked like a real person without a proof, and pictures were not recorded at all.
+- `FaceSampleCheck` is the one check for `POST /auth/mfa/step`, `POST /auth/sessions/{id}/steps/{n}`
+  and `POST /auth/2fa/verify-method`. The last two neither recorded nor enforced anything before,
+  although the second one issues tokens.
+- ENFORCE accepts a picture only with the processor's own `liveness` statement. A processor
+  that is down, too old, or without its anti-spoof model never ends as accepted.
+- New report `GET /api/v1/admin/face-liveness/report` and `/report.csv` (tenant administrators:
+  own tenant): counts per tenant and day, with advice when to enforce and when to go back.
+- A failed check explains itself: `errorCode` `FACE_LIVENESS_NOT_PROVEN` or
+  `FACE_CHECK_INCOMPLETE` with a helpful `message`. A mismatch stays generic.
+- The adapter keeps the processor's `error_code` of a refused verification (`LIVENESS_FAILED`,
+  `ANTISPOOF_BLOCKED`); it was lost and looked like a missing verdict.
+- No new setting and no migration; the default stays AUDIT. Rules: `docs/FACE_EMBEDDING_LIVENESS.md`.
+  Deploy the biometric processor with the `liveness` statement first.
+
 ### 2026-11-30 - Fail-closed auth-flow lookup + passkey delete without enrollment row (security)
 
 - **Y1 — single-factor downgrade on auth-flow lookup failure.** After the password was verified,

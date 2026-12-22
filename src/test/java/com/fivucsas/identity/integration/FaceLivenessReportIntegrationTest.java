@@ -111,9 +111,18 @@ class FaceLivenessReportIntegrationTest {
                 Outcome.ACCEPTED, null);
 
         assertThat(read(measured)).containsExactly(
-                new Row(measured, null, null, new Counts(7, 5, 4, 2, 1, 5, 1, 0, 1, 0, 0, 1, 0, 0)),
-                new Row(measured, null, DAY1, new Counts(4, 3, 3, 2, 1, 4, 1, 0, 0, 0, 0, 0, 0, 0)),
-                new Row(measured, null, DAY2, new Counts(3, 2, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0)));
+                new Row(measured, null, null, new Counts(7, 5, 4, 2, 1, 5, 1, 0, 1, 0, 0, 1, 0, 0, 0)),
+                new Row(measured, null, DAY1, new Counts(4, 3, 3, 2, 1, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0)),
+                new Row(measured, null, DAY2, new Counts(3, 2, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0)));
+    }
+
+    @Test
+    void aPictureTheProcessorDidNotVouchFor_isCountedApart() {
+        signIn(measured, ayse, DAY1, Event.FACE_IMAGE_CHECKED, Evidence.NONE, Outcome.ACCEPTED, BROWSER);
+        signIn(measured, ayse, DAY1, Event.FACE_IMAGE_CHECKED, Evidence.PHOTO_CHECK, Outcome.ACCEPTED, BROWSER);
+
+        assertThat(read(measured)).first().isEqualTo(
+                new Row(measured, null, null, new Counts(2, 2, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1)));
     }
 
     @Test
@@ -125,7 +134,7 @@ class FaceLivenessReportIntegrationTest {
         write(enforced, stranger, DAY1, Event.FACE_IMAGE_REQUIRED, Flow.ENROLLMENT, Evidence.NONE,
                 Outcome.IMAGE_REQUESTED, null);
 
-        Counts expected = new Counts(2, 1, 0, 0, 0, 0, 0, 1, 0, 2, 1, 0, 1, 0);
+        Counts expected = new Counts(2, 1, 0, 0, 0, 0, 0, 1, 0, 2, 1, 0, 1, 0, 0);
         assertThat(read(enforced)).containsExactly(
                 new Row(enforced, null, null, expected), new Row(enforced, null, DAY1, expected));
         assertThat(read(null)).extracting(Row::tenantId).contains(enforced);
@@ -139,7 +148,7 @@ class FaceLivenessReportIntegrationTest {
                 UUID.randomUUID(), measured, ayse, night(DAY1));
 
         assertThat(read(measured)).first().isEqualTo(
-                new Row(measured, null, null, new Counts(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)));
+                new Row(measured, null, null, new Counts(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0)));
     }
 
     @Test

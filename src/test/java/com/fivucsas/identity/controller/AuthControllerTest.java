@@ -174,6 +174,7 @@ class AuthControllerTest {
 
     @MockBean
     private BiometricServicePort biometricService;
+    @MockBean private com.fivucsas.identity.application.service.liveness.FaceSampleCheck faceSampleCheck;
 
     @MockBean
     private WebAuthnService webAuthnService;
@@ -930,6 +931,32 @@ class AuthControllerTest {
 
         verify(auditLogPort, times(1)).logTwoFactorFailed(
                 eq(userId.toString()), eq("FINGERPRINT"), anyString(), anyString(), anyString());
+    }
+
+    private org.springframework.test.web.servlet.ResultActions face2fa(
+            com.fivucsas.identity.application.service.liveness.FaceVerdict verdict) throws Exception {
+        java.util.UUID userId = java.util.UUID.randomUUID();
+        com.fivucsas.identity.entity.User user = userWithEmailOtp(userId);
+        when(userRepository.findByEmail(TEST_EMAIL)).thenReturn(java.util.Optional.of(user));
+        when(faceSampleCheck.picture(org.mockito.ArgumentMatchers.argThat(a -> a != null && userId.equals(a.userId())),
+                eq("aGk="))).thenReturn(verdict);
+        return mockMvc.perform(post("/api/v1/auth/2fa/verify-method").with(csrf()).principal(authFor(TEST_EMAIL))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"method\":\"FACE\",\"data\":{\"image\":\"aGk=\"}}"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/auth/2fa/verify-method - FACE uses the shared check and explains a missing proof")
+    void testVerify2FAMethod_Face_UsesTheSharedCheck() throws Exception {
+        var accepted = com.fivucsas.identity.application.service.liveness.FaceVerdict.of(
+                java.util.Map.of("verified", true));
+
+        face2fa(accepted).andExpect(status().isOk()).andExpect(jsonPath("$.success").value(true));
+        face2fa(accepted.requirePhotoCheck()).andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.errorCode").value("FACE_LIVENESS_NOT_PROVEN"))
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("live person")));
+        verify(biometricService, never()).verifyFace(any(), any());
     }
 
     // --- login-config contract (task #16 B/C) ---

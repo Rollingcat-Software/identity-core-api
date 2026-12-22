@@ -16,7 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class FaceLivenessReadinessTest {
 
     private static Counts counts(long checks, long accepted, long usersOnApps, long unavailable) {
-        return new Counts(checks, accepted, accepted, 5, usersOnApps, accepted, 0, 0, unavailable, 0, 0, 0, 0, 0);
+        return new Counts(checks, accepted, accepted, 5, usersOnApps, accepted, 0, 0, unavailable, 0, 0, 0, 0, 0, 0);
     }
 
     private static Assessment audit(Counts total, long days) {
@@ -40,6 +40,14 @@ class FaceLivenessReadinessTest {
     @Test
     void noData_isNeverReady() {
         assertThat(audit(Counts.NONE, 0).advice()).isEqualTo(Advice.KEEP_MEASURING);
+    }
+
+    @Test
+    void notReady_whileTheProcessorDoesNotStateItsPictureCheck() {
+        Counts onePictureWithoutStatement = new Counts(100, 90, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+
+        assertThat(audit(onePictureWithoutStatement, 14))
+                .isEqualTo(new Assessment(Advice.KEEP_MEASURING, List.of(Reason.PICTURE_CHECK_NOT_STATED)));
     }
 
     @Test

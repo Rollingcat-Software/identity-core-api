@@ -4,6 +4,7 @@ import com.fivucsas.identity.application.port.output.AuditLogPort;
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
 import com.fivucsas.identity.application.service.ClientSideEmbeddingPolicy;
 import com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy;
+import com.fivucsas.identity.application.service.liveness.FaceSampleCheck;
 import com.fivucsas.identity.application.service.mfa.LivenessEmbeddingDigest;
 import com.fivucsas.identity.application.service.mfa.MfaFailureReasons;
 import com.fivucsas.identity.application.service.mfa.MfaStepResult;
@@ -90,8 +91,8 @@ class FaceVerifyMfaStepHandlerTest {
     private FaceVerifyMfaStepHandler handler(boolean embeddingEnabled, String livenessMode) {
         ClientSideEmbeddingPolicy policy =
                 new ClientSideEmbeddingPolicy(embeddingEnabled, "");
-        return new FaceVerifyMfaStepHandler(bio, policy,
-                new FaceEmbeddingLivenessPolicy(livenessMode, ""), audit);
+        return new FaceVerifyMfaStepHandler(policy,
+                new FaceSampleCheck(bio, new FaceEmbeddingLivenessPolicy(livenessMode, ""), audit));
     }
 
     static Stream<Map<String, Object>> answersWithoutLivenessStatement() {
@@ -384,9 +385,9 @@ class FaceVerifyMfaStepHandlerTest {
         void mixedTenants() {
             unpaired();
             UUID enforced = UUID.fromString("22222222-2222-2222-2222-222222222222");
-            FaceVerifyMfaStepHandler h = new FaceVerifyMfaStepHandler(bio,
+            FaceVerifyMfaStepHandler h = new FaceVerifyMfaStepHandler(
                     new ClientSideEmbeddingPolicy(true, ""),
-                    new FaceEmbeddingLivenessPolicy("AUDIT", enforced.toString()), audit);
+                    new FaceSampleCheck(bio, new FaceEmbeddingLivenessPolicy("AUDIT", enforced.toString()), audit));
             embeddingMatches();
 
             assertThat(h.verify(session, user, Map.of("embedding", EMBEDDING)).valid()).isTrue();
@@ -684,9 +685,9 @@ class FaceVerifyMfaStepHandlerTest {
         @DisplayName("ENFORCE via the canary list for this tenant while the global mode is AUDIT → challenge")
         void enforce_viaCanary() {
             unpaired();
-            FaceVerifyMfaStepHandler h = new FaceVerifyMfaStepHandler(bio,
+            FaceVerifyMfaStepHandler h = new FaceVerifyMfaStepHandler(
                     new ClientSideEmbeddingPolicy(true, ""),
-                    new FaceEmbeddingLivenessPolicy("AUDIT", TENANT_ID.toString()), audit);
+                    new FaceSampleCheck(bio, new FaceEmbeddingLivenessPolicy("AUDIT", TENANT_ID.toString()), audit));
 
             MfaStepResult r = h.verify(session, user, Map.of("embedding", EMBEDDING));
 

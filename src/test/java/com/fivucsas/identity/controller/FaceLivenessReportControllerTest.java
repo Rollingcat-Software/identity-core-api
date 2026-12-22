@@ -82,7 +82,7 @@ class FaceLivenessReportControllerTest {
 
     private void reportFor(UUID scope) {
         when(tenantScopeResolver.currentScope()).thenReturn(scope);
-        Counts counts = new Counts(12, 10, 7, 4, 1, 8, 1, 0, 1, 0, 0, 2, 0, 3);
+        Counts counts = new Counts(12, 10, 7, 4, 1, 8, 1, 0, 1, 0, 0, 2, 0, 3, 1);
         LocalDate day = LocalDate.parse("2026-12-21");
         when(useCase.execute(any(), anyInt(), any())).thenReturn(new FaceLivenessReport(day, day,
                 "Europe/Istanbul", "AUDIT", List.of(new FaceLivenessReport.Tenant(TENANT, "=Acme, \"A\"", "AUDIT",
@@ -106,7 +106,7 @@ class FaceLivenessReportControllerTest {
     @Test
     void csv_hasOneTotalLineAndOneLinePerDay() throws Exception {
         reportFor(null);
-        String counts = "12,10,7,4,1,8,1,0,1,0,0,2,0,3";
+        String counts = "12,10,7,4,1,8,1,0,1,0,0,2,0,3,1";
         String head = "\"'=Acme, \"\"A\"\"\"," + TENANT + ",AUDIT,KEEP_MEASURING,TOO_FEW_DAYS APPS_WITHOUT_PROOF,";
 
         mockMvc.perform(get("/api/v1/admin/face-liveness/report.csv").param("days", "7"))
@@ -116,7 +116,7 @@ class FaceLivenessReportControllerTest {
                         "tenant,tenantId,mode,advice,reasons,day,checks,accepted,acceptedWithoutProof,"
                                 + "usersWithoutProof,usersWithoutProofOnApps,checksWithoutProof,notMatched,"
                                 + "livenessRefused,unavailable,usersAskedForPicture,usersNotSignedIn,"
-                                + "enrollmentsWithoutProof,enrollmentsRefused,withoutOutcome\r\n"
+                                + "enrollmentsWithoutProof,enrollmentsRefused,withoutOutcome,picturesWithoutProof\r\n"
                                 + head + "all," + counts + "\r\n"
                                 + head + "2026-12-21," + counts + "\r\n"));
     }

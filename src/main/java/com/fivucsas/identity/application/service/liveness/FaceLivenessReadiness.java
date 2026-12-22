@@ -42,6 +42,8 @@ public final class FaceLivenessReadiness {
         TOO_FEW_DAYS, TOO_FEW_SIGN_INS,
         /** People sign in without a proof from an app that may not answer the picture request. */
         APPS_WITHOUT_PROOF,
+        /** The processor does not state its picture check (too old, or degraded): enforcing refuses every picture. */
+        PICTURE_CHECK_NOT_STATED,
         PROCESSOR_UNRELIABLE, PEOPLE_NOT_SIGNED_IN,
         /** The authors' trial enrolls from embeddings only; enforcing its tenant stops the trial. */
         AUTHOR_TRIAL_TENANT
@@ -82,6 +84,9 @@ public final class FaceLivenessReadiness {
         }
         if (total.usersWithoutProofOnApps() > 0) {
             reasons.add(Reason.APPS_WITHOUT_PROOF);
+        }
+        if (total.picturesWithoutProof() > 0) {
+            reasons.add(Reason.PICTURE_CHECK_NOT_STATED);
         }
         return new Assessment(reasons.isEmpty() ? Advice.READY_TO_ENFORCE : Advice.KEEP_MEASURING, reasons);
     }

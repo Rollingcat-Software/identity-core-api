@@ -49,7 +49,7 @@ class FaceLivenessReportServiceTest {
     }
 
     private static Counts accepted(long checks, long asked, long notSignedIn) {
-        return new Counts(checks, checks, checks, 1, 0, checks, 0, 0, 0, asked, notSignedIn, 0, 0, 0);
+        return new Counts(checks, checks, checks, 1, 0, checks, 0, 0, 0, asked, notSignedIn, 0, 0, 0, 0);
     }
 
     @Test

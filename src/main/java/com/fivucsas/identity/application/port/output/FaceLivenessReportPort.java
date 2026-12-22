@@ -37,12 +37,15 @@ public interface FaceLivenessReportPort {
      * @param enrollmentsWithoutProof face enrollments let through without a proof
      * @param enrollmentsRefused      face enrollments sent back for a picture
      * @param withoutOutcome          older rows, written before outcomes were recorded; in no other number
+     * @param picturesWithoutProof    accepted pictures (a part of {@code acceptedWithoutProof}) for which the
+     *                                processor did not state its check: enforcing refuses every one of them
      */
     record Counts(long checks, long accepted, long acceptedWithoutProof, long usersWithoutProof,
                   long usersWithoutProofOnApps, long checksWithoutProof, long notMatched,
                   long livenessRefused, long unavailable, long usersAskedForPicture, long usersNotSignedIn,
-                  long enrollmentsWithoutProof, long enrollmentsRefused, long withoutOutcome) {
+                  long enrollmentsWithoutProof, long enrollmentsRefused, long withoutOutcome,
+                  long picturesWithoutProof) {
 
-        public static final Counts NONE = new Counts(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        public static final Counts NONE = new Counts(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     }
 }
