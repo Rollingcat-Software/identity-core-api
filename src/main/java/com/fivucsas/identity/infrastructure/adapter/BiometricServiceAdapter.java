@@ -1,6 +1,7 @@
 package com.fivucsas.identity.infrastructure.adapter;
 
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
+import com.fivucsas.identity.application.service.liveness.FaceVerdict;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
@@ -53,7 +54,7 @@ public class BiometricServiceAdapter implements BiometricServicePort {
     private final String biometricServiceUrl;
 
     /** Stable error code returned when the breaker is open or the bulkhead is full. */
-    public static final String ERROR_CODE_SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE";
+    public static final String ERROR_CODE_SERVICE_UNAVAILABLE = FaceVerdict.SERVICE_UNAVAILABLE;
 
     private static final String UNAVAILABLE_MESSAGE = "Biometric service temporarily unavailable";
 
@@ -192,16 +193,16 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             return response;
         } catch (HttpClientErrorException e) {
             log.warn("Biometric service client error for verification: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Verification rejected: " + e.getResponseBodyAsString());
+            return rejectedVerification(e);
         } catch (HttpServerErrorException e) {
             log.error("Biometric service server error for verification: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Biometric service error, please retry");
+            return failedVerification("Biometric service error, please retry");
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for verification: {}", e.getMessage());
-            return errorResponse("Biometric service unavailable");
+            return failedVerification("Biometric service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service communication error for verification: {}", e.getMessage());
-            return errorResponse("Biometric service communication error");
+            return failedVerification("Biometric service communication error");
         }
     }
 
@@ -215,16 +216,16 @@ public class BiometricServiceAdapter implements BiometricServicePort {
             return response;
         } catch (HttpClientErrorException e) {
             log.warn("Biometric service client error for embedding verification: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Verification rejected: " + e.getResponseBodyAsString());
+            return rejectedVerification(e);
         } catch (HttpServerErrorException e) {
             log.error("Biometric service server error for embedding verification: {} {}", e.getStatusCode(), e.getMessage());
-            return errorResponse("Biometric service error, please retry");
+            return failedVerification("Biometric service error, please retry");
         } catch (ResourceAccessException e) {
             log.error("Biometric service unreachable for embedding verification: {}", e.getMessage());
-            return errorResponse("Biometric service unavailable");
+            return failedVerification("Biometric service unavailable");
         } catch (RestClientException e) {
             log.error("Biometric service communication error for embedding verification: {}", e.getMessage());
-            return errorResponse("Biometric service communication error");
+            return failedVerification("Biometric service communication error");
         }
     }
 
@@ -1043,6 +1044,40 @@ public class BiometricServiceAdapter implements BiometricServicePort {
 
     private Map<String, Object> errorResponse(String message) {
         return Map.of("success", false, "message", message);
+    }
+
+    /** A face verification that got no answer from the processor (5xx, transport, timeout). */
+    private Map<String, Object> failedVerification(String message) {
+        return Map.of("success", false, "error_code", FaceVerdict.SERVICE_FAILED, "message", message);
+    }
+
+    /**
+     * A 4xx answer of a face verification. The processor names the cause in
+     * {@code error_code}, at the top level (domain errors) or inside {@code detail}
+     * (route errors); without it a failed liveness check looks like a missing verdict.
+     */
+    private Map<String, Object> rejectedVerification(HttpClientErrorException e) {
+        String message = "Verification rejected: " + e.getResponseBodyAsString();
+        String code = processorErrorCode(e);
+        return code == null
+                ? errorResponse(message)
+                : Map.of("success", false, "error_code", code, "message", message);
+    }
+
+    private static String processorErrorCode(HttpClientErrorException e) {
+        try {
+            Map<String, Object> body = e.getResponseBodyAs(MAP_TYPE);
+            if (body == null) {
+                return null;
+            }
+            Object code = body.get("error_code");
+            if (code == null && body.get("detail") instanceof Map<?, ?> detail) {
+                code = detail.get("error_code");
+            }
+            return code instanceof String text && !text.isBlank() ? text : null;
+        } catch (RuntimeException notJson) {
+            return null;
+        }
     }
 
     /** Count-based sliding-window circuit breaker (CLOSED -> OPEN -> HALF_OPEN -> CLOSED). */

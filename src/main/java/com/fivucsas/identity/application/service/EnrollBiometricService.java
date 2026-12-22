@@ -8,6 +8,11 @@ import com.fivucsas.identity.application.port.output.AuditLogPort;
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
 import com.fivucsas.identity.domain.exception.BiometricEnrollmentException;
 import com.fivucsas.identity.domain.exception.FaceImageRequiredException;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Event;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Evidence;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Flow;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Outcome;
 import com.fivucsas.identity.domain.exception.UserNotFoundException;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
 import com.fivucsas.identity.domain.repository.UserDomainRepository;
@@ -49,9 +54,6 @@ public class EnrollBiometricService implements EnrollBiometricUseCase {
     private final FaceEmbeddingLivenessPolicy livenessPolicy;
     private final AuditLogPort auditLogPort;
 
-    static final String EVENT_ENROLL_UNPAIRED = "FACE_EMBEDDING_ENROLL_UNPAIRED";
-    static final String EVENT_ENROLL_ON_BEHALF = "FACE_EMBEDDING_ENROLL_ON_BEHALF";
-
     @Override
     @Transactional
     public BiometricResponse execute(EnrollBiometricCommand command) {
@@ -73,7 +75,8 @@ public class EnrollBiometricService implements EnrollBiometricUseCase {
         // embedding enroll is refused with FaceImageRequiredException (409
         // FACE_IMAGE_REQUIRED, the client re-enrolls with an image), while an
         // operator with biometric:enroll enrolling another user is still allowed
-        // and audited (FACE_EMBEDDING_ENROLL_ON_BEHALF).
+        // and audited (FACE_EMBEDDING_ENROLL_ON_BEHALF). A refusal is recorded too
+        // (FACE_IMAGE_REQUIRED). One row per decision, after the outcome is known.
         List<Double> embedding = command.getEmbedding();
         boolean hasEmbedding = embedding != null && !embedding.isEmpty();
         Map<String, Object> response;
@@ -87,8 +90,7 @@ public class EnrollBiometricService implements EnrollBiometricUseCase {
         // OFF for the tenant, so a JSON request with the flag off never reaches
         // here with an embedding; the policy re-check below is defense-in-depth.
         if (hasEmbedding && clientSideEmbeddingPolicy.isEnabledForTenant(command.getTenantId())) {
-            enforceEmbeddingEnrollLiveness(command);
-            response = biometricService.enrollEmbedding(command.getTenantId(), userId, embedding);
+            response = enrollEmbeddingUnderLivenessRule(command, userId, embedding);
         } else {
             // Call external biometric service. Forward tenant_id +
             // client_embedding(s) so pgvector queries can be tenant-scoped and
@@ -141,36 +143,55 @@ public class EnrollBiometricService implements EnrollBiometricUseCase {
      * Gap Ü2 enrollment rule; see the comment at the call site. Throws
      * {@link FaceImageRequiredException} before any bio call when refused.
      */
-    private void enforceEmbeddingEnrollLiveness(EnrollBiometricCommand command) {
+    private Map<String, Object> enrollEmbeddingUnderLivenessRule(
+            EnrollBiometricCommand command, UUID userId, List<Double> embedding) {
         // Decided on the principal's tenant (server-side), NOT command.getTenantId():
         // that one is the enrolled user's tenant (the bio partition), and the mode
         // follows the caller's tenant, as before.
         FaceEmbeddingLivenessPolicy.Mode mode = livenessPolicy.modeFor(command.getLivenessTenantId());
-        switch (mode) {
-            case OFF -> { /* behaviour from before the policy existed */ }
-            case AUDIT -> audit(command, EVENT_ENROLL_UNPAIRED);
-            case ENFORCE -> {
-                if (!command.isOnBehalfOfOtherUser()) {
-                    log.info("AUDIT: embedding face enrollment refused, image required — userId={}, tenantId={}",
-                            command.getUserId(), command.getLivenessTenantId());
-                    throw new FaceImageRequiredException();
-                }
-                log.warn("AUDIT: embedding face enrollment by an operator for another user allowed under ENFORCE — userId={}, tenantId={}",
+        Event event = Event.FACE_EMBEDDING_ENROLL_UNPAIRED;
+        if (mode == FaceEmbeddingLivenessPolicy.Mode.ENFORCE) {
+            if (!command.isOnBehalfOfOtherUser()) {
+                log.info("AUDIT: embedding face enrollment refused, image required — userId={}, tenantId={}",
                         command.getUserId(), command.getLivenessTenantId());
-                audit(command, EVENT_ENROLL_ON_BEHALF);
+                record(command, userId, mode, Event.FACE_IMAGE_REQUIRED, Outcome.IMAGE_REQUESTED);
+                throw new FaceImageRequiredException();
             }
+            log.warn("AUDIT: embedding face enrollment by an operator for another user allowed under ENFORCE — userId={}, tenantId={}",
+                    command.getUserId(), command.getLivenessTenantId());
+            event = Event.FACE_EMBEDDING_ENROLL_ON_BEHALF;
+        }
+        Outcome outcome = Outcome.UNAVAILABLE;
+        try {
+            Map<String, Object> response =
+                    biometricService.enrollEmbedding(command.getTenantId(), userId, embedding);
+            outcome = isSuccess(response) ? Outcome.ACCEPTED : Outcome.NO_VERDICT;
+            return response;
+        } finally {
+            record(command, userId, mode, event, outcome);
         }
     }
 
-    private void audit(EnrollBiometricCommand command, String eventType) {
+    /** Best-effort: an audit failure never changes the enrollment. OFF records nothing. */
+    private void record(EnrollBiometricCommand command, UUID userId,
+                        FaceEmbeddingLivenessPolicy.Mode mode, Event event, Outcome outcome) {
+        if (mode == FaceEmbeddingLivenessPolicy.Mode.OFF) {
+            return;
+        }
         try {
-            auditLogPort.logSecurityEvent(command.getUserId(), eventType, null,
-                    "tenantId=" + command.getLivenessTenantId()
-                            + ", requestTenantId=" + command.getTenantId()
-                            + ", onBehalfOfOtherUser=" + command.isOnBehalfOfOtherUser());
+            auditLogPort.logFaceLivenessDecision(new FaceLivenessDecision(
+                    uuidOrNull(command.getLivenessTenantId()), userId, event, Flow.ENROLLMENT, mode.name(),
+                    Evidence.NONE, outcome, null, null, null, null));
         } catch (RuntimeException e) {
-            log.warn("Failed to write {} audit event for userId={}: {}",
-                    eventType, command.getUserId(), e.getMessage());
+            log.warn("Failed to write {} audit event for userId={}: {}", event, userId, e.getMessage());
+        }
+    }
+
+    private static UUID uuidOrNull(String value) {
+        try {
+            return value == null || value.isBlank() ? null : UUID.fromString(value.trim());
+        } catch (IllegalArgumentException e) {
+            return null;
         }
     }
 

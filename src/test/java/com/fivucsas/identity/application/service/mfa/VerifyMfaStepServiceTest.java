@@ -10,6 +10,7 @@ import com.fivucsas.identity.domain.model.auth.AuthMethodType;
 import com.fivucsas.identity.domain.model.auth.OperationType;
 import com.fivucsas.identity.domain.model.auth.StepType;
 import com.fivucsas.identity.domain.repository.UserRepository;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Event;
 import com.fivucsas.identity.entity.AuthFlow;
 import com.fivucsas.identity.entity.AuthFlowStep;
 import com.fivucsas.identity.entity.AuthMethod;
@@ -35,6 +36,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
+import static com.fivucsas.identity.domain.model.liveness.Decisions.decision;
+import static com.fivucsas.identity.domain.model.liveness.Decisions.ofEvent;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -874,10 +877,9 @@ class VerifyMfaStepServiceTest {
             bio = org.mockito.Mockito.mock(com.fivucsas.identity.application.port.output.BiometricServicePort.class);
             com.fivucsas.identity.application.service.mfa.handler.FaceVerifyMfaStepHandler realFace =
                     new com.fivucsas.identity.application.service.mfa.handler.FaceVerifyMfaStepHandler(
-                            bio,
                             new com.fivucsas.identity.application.service.ClientSideEmbeddingPolicy(true, ""),
-                            new com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy("ENFORCE", ""),
-                            auditLogPort);
+                            new com.fivucsas.identity.application.service.liveness.FaceSampleCheck(bio,
+                                    new com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy("ENFORCE", ""), auditLogPort));
             enforcing = new VerifyMfaStepService(
                     List.of(passwordHandler, realFace),
                     mfaSessionRepository, userRepository, authFlowRepository,
@@ -930,7 +932,8 @@ class VerifyMfaStepServiceTest {
 
             // 2) the same step re-sent with the image → bio PAD + match → AUTHENTICATED
             stubTokens();
-            when(bio.verifyFace(eq(userId), any())).thenReturn(Map.of("verified", true));
+            when(bio.verifyFace(eq(userId), any())).thenReturn(Map.of("verified", true,
+                    "liveness", Map.of("checked", true, "is_live", true)));
 
             VerifyMfaStepResponse second = enforcing.execute(req("FACE", Map.of("image", image)));
 
@@ -941,7 +944,8 @@ class VerifyMfaStepServiceTest {
             verify(tokenGenerator).generateAccessToken(anyString(), amr.capture());
             assertThat(amr.getValue()).containsExactly("pwd", "face");
             verify(loginAccountStateGuard, never()).recordFailedAttempt(any(), any(), any(), any());
-            verify(auditLogPort).logSecurityEvent(eq(userId.toString()), eq("FACE_IMAGE_REQUIRED"), any(), anyString());
+            verify(auditLogPort).logFaceLivenessDecision(
+                    decision(userId, Event.FACE_IMAGE_REQUIRED));
         }
 
         private MfaSession puzzleThenFaceSession(UUID userId, UUID flowId, String pinnedDigest) {
@@ -970,8 +974,8 @@ class VerifyMfaStepServiceTest {
             assertThat(result.body()).containsEntry("status", "AUTHENTICATED");
             verify(bio).verifyEmbedding(any(), eq(userId), eq(embedding));
             verify(bio, never()).verifyFace(any(), any());
-            verify(auditLogPort).logSecurityEvent(eq(userId.toString()), eq("FACE_EMBEDDING_PAIRED"), any(),
-                    org.mockito.ArgumentMatchers.contains("pairing=PAIRED"));
+            verify(auditLogPort).logFaceLivenessDecision(
+                    decision(userId, Event.FACE_EMBEDDING_PAIRED, d -> "PAIRED".equals(d.binding())));
         }
 
         @Test
@@ -1000,8 +1004,8 @@ class VerifyMfaStepServiceTest {
 
             assertThat(result.body()).containsEntry("status", "FACE_IMAGE_REQUIRED");
             verify(bio, never()).verifyEmbedding(any(), any(), any());
-            verify(auditLogPort).logSecurityEvent(eq(userId.toString()), eq("FACE_IMAGE_REQUIRED"), any(),
-                    org.mockito.ArgumentMatchers.contains("pairing=EMBEDDING_MISMATCH"));
+            verify(auditLogPort).logFaceLivenessDecision(
+                    decision(userId, Event.FACE_IMAGE_REQUIRED, d -> "EMBEDDING_MISMATCH".equals(d.binding())));
         }
 
         @Test
@@ -1049,10 +1053,9 @@ class VerifyMfaStepServiceTest {
                             guard);
             com.fivucsas.identity.application.service.mfa.handler.FaceVerifyMfaStepHandler realFace =
                     new com.fivucsas.identity.application.service.mfa.handler.FaceVerifyMfaStepHandler(
-                            bio,
                             new com.fivucsas.identity.application.service.ClientSideEmbeddingPolicy(true, ""),
-                            new com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy("ENFORCE", ""),
-                            auditLogPort);
+                            new com.fivucsas.identity.application.service.liveness.FaceSampleCheck(bio,
+                                    new com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy("ENFORCE", ""), auditLogPort));
             VerifyMfaStepService puzzleThenFace = new VerifyMfaStepService(
                     List.of(realPuzzle, realFace),
                     mfaSessionRepository, userRepository, authFlowRepository,
@@ -1076,9 +1079,9 @@ class VerifyMfaStepServiceTest {
 
             assertThat(face.body()).containsEntry("status", "FACE_IMAGE_REQUIRED");
             verify(bio, times(1)).verifyEmbedding(any(), any(), any());
-            verify(auditLogPort, never()).logSecurityEvent(any(), eq("FACE_EMBEDDING_PAIRED"), any(), any());
-            verify(auditLogPort).logSecurityEvent(eq(userId.toString()), eq("FACE_IMAGE_REQUIRED"), any(),
-                    org.mockito.ArgumentMatchers.contains("pairing=PUZZLE_NOT_BOUND"));
+            verify(auditLogPort, never()).logFaceLivenessDecision(ofEvent(Event.FACE_EMBEDDING_PAIRED));
+            verify(auditLogPort).logFaceLivenessDecision(
+                    decision(userId, Event.FACE_IMAGE_REQUIRED, d -> "PUZZLE_NOT_BOUND".equals(d.binding())));
         }
 
         @Test
@@ -1102,8 +1105,52 @@ class VerifyMfaStepServiceTest {
             VerifyMfaStepResponse second = enforcing.execute(req("FACE", Map.of("image", image)));
 
             assertThat(second.body()).containsEntry("status", "FAILED");
+            assertThat(second.body())
+                    .containsEntry("errorCode", "FACE_LIVENESS_NOT_PROVEN")
+                    .containsEntry("nextAction", "RETRY_OR_SWITCH_METHOD");
+            assertThat((String) second.body().get("message"))
+                    .contains("live person", "Take a new photo", "another sign-in method");
             assertThat(session.getCompletedMethods()).containsExactly("PASSWORD");
             verify(loginAccountStateGuard, times(1)).recordFailedAttempt(eq(userId), any(), any(), eq(CLIENT_IP));
+        }
+
+        private VerifyMfaStepResponse faceImageAnsweredWith(UUID userId, MfaSession session, Map<String, Object> answer) {
+            AuthFlow flow = flowOf(session.getFlowId(),
+                    stepOf(1, AuthMethodType.PASSWORD),
+                    stepOf(2, AuthMethodType.FACE));
+            User user = userMock(userId);
+            when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN)).thenReturn(Optional.of(session));
+            when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+            when(authFlowRepository.findById(any())).thenReturn(Optional.of(flow));
+            when(bio.verifyFace(eq(userId), any())).thenReturn(answer);
+            return enforcing.execute(req("FACE", Map.of("image", image)));
+        }
+
+        @Test
+        void processorDown_enforced_neverSignsIn_andSaysSo() {
+            UUID userId = UUID.randomUUID();
+            MfaSession session = mfaSessionAt(SESSION_TOKEN, userId, UUID.randomUUID(), 2, 2, "[\"PASSWORD\"]");
+
+            VerifyMfaStepResponse result = faceImageAnsweredWith(userId, session,
+                    Map.of("success", false, "error_code", "SERVICE_UNAVAILABLE", "message", "down"));
+
+            assertThat(result.body())
+                    .containsEntry("status", "FAILED")
+                    .containsEntry("errorCode", "FACE_CHECK_INCOMPLETE");
+            assertThat(session.getCompletedMethods()).containsExactly("PASSWORD");
+            verify(tokenGenerator, never()).generateAccessToken(anyString(), any());
+        }
+
+        @Test
+        void mismatch_staysGeneric_soTheAnswerSaysNothingAboutTheFace() {
+            UUID userId = UUID.randomUUID();
+            MfaSession session = mfaSessionAt(SESSION_TOKEN, userId, UUID.randomUUID(), 2, 2, "[\"PASSWORD\"]");
+
+            VerifyMfaStepResponse result = faceImageAnsweredWith(userId, session, Map.of("verified", false));
+
+            assertThat(result.body())
+                    .containsEntry("message", "Verification failed for FACE")
+                    .doesNotContainKey("errorCode");
         }
     }
 }

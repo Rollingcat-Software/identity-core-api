@@ -4,9 +4,15 @@ import com.fivucsas.identity.application.port.output.AuditLogPort;
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
 import com.fivucsas.identity.application.service.ClientSideEmbeddingPolicy;
 import com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy;
+import com.fivucsas.identity.application.service.liveness.FaceSampleCheck;
 import com.fivucsas.identity.application.service.mfa.LivenessEmbeddingDigest;
 import com.fivucsas.identity.application.service.mfa.MfaFailureReasons;
 import com.fivucsas.identity.application.service.mfa.MfaStepResult;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Event;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Evidence;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Flow;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Outcome;
 import com.fivucsas.identity.entity.MfaSession;
 import com.fivucsas.identity.entity.User;
 import org.junit.jupiter.api.BeforeEach;
@@ -14,17 +20,21 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Stream;
 
+import static com.fivucsas.identity.domain.model.liveness.Decisions.decision;
+import static com.fivucsas.identity.domain.model.liveness.Decisions.ofEvent;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -81,8 +91,17 @@ class FaceVerifyMfaStepHandlerTest {
     private FaceVerifyMfaStepHandler handler(boolean embeddingEnabled, String livenessMode) {
         ClientSideEmbeddingPolicy policy =
                 new ClientSideEmbeddingPolicy(embeddingEnabled, "");
-        return new FaceVerifyMfaStepHandler(bio, policy,
-                new FaceEmbeddingLivenessPolicy(livenessMode, ""), audit);
+        return new FaceVerifyMfaStepHandler(policy,
+                new FaceSampleCheck(bio, new FaceEmbeddingLivenessPolicy(livenessMode, ""), audit));
+    }
+
+    static Stream<Map<String, Object>> answersWithoutLivenessStatement() {
+        return Stream.of(
+                Map.of("verified", true),
+                Map.of("verified", true, "liveness", "yes"),
+                Map.of("verified", true, "liveness", Map.of("checked", false, "is_live", true)),
+                Map.of("verified", true, "liveness", Map.of("checked", true, "is_live", false)),
+                Map.of("verified", true, "liveness", Map.of("checked", true)));
     }
 
     @Test
@@ -285,7 +304,102 @@ class FaceVerifyMfaStepHandlerTest {
         }
 
         private void imageMatches() {
-            when(bio.verifyFace(eq(USER_ID), any())).thenReturn(Map.of("verified", true));
+            when(bio.verifyFace(eq(USER_ID), any())).thenReturn(Map.of("verified", true,
+                    "liveness", Map.of("checked", true, "is_live", true, "backend", "uniface")));
+        }
+
+        private FaceLivenessDecision recorded() {
+            ArgumentCaptor<FaceLivenessDecision> row = ArgumentCaptor.forClass(FaceLivenessDecision.class);
+            verify(audit, times(1)).logFaceLivenessDecision(row.capture());
+            return row.getValue();
+        }
+
+        // ---- the outcome is recorded, once, whatever it is ----
+
+        @Test
+        @DisplayName("AUDIT: a stranger without a proof is recorded as NOT_MATCHED, not as a person who would be stopped")
+        void audit_unpaired_notMatched() {
+            unpaired();
+            when(bio.verifyEmbedding(any(), any(), any())).thenReturn(Map.of("verified", false));
+
+            MfaStepResult r = handler(true, "AUDIT").verify(session, user, Map.of("embedding", EMBEDDING));
+
+            assertThat(r.valid()).isFalse();
+            assertThat(recorded().outcome()).isEqualTo(Outcome.NOT_MATCHED);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"AUDIT", "ENFORCE"})
+        @DisplayName("processor down on the image path: refused, recorded as UNAVAILABLE")
+        void processorDown_image_neverAccepted(String mode) {
+            when(bio.verifyFace(any(), any())).thenReturn(
+                    Map.of("success", false, "error_code", "SERVICE_UNAVAILABLE", "message", "x"));
+
+            MfaStepResult r = handler(true, mode).verify(session, user, Map.of("image", IMAGE_B64));
+
+            assertThat(r.valid()).isFalse();
+            assertThat(r.failureReason()).isEqualTo(MfaFailureReasons.FACE_VERIFIER_NO_VERDICT);
+            assertThat(recorded().outcome()).isEqualTo(Outcome.UNAVAILABLE);
+        }
+
+        @Test
+        @DisplayName("ENFORCE + processor throws on a re-routed picture: no acceptance, recorded as UNAVAILABLE")
+        void processorThrows_enforced_neverAccepted() {
+            unpaired();
+            when(bio.verifyFace(any(), any())).thenThrow(new IllegalStateException("boom"));
+
+            assertThatThrownBy(() -> handler(true, "ENFORCE").verify(session, user,
+                    Map.of("embedding", EMBEDDING, "image", IMAGE_B64)))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(recorded().outcome()).isEqualTo(Outcome.UNAVAILABLE);
+        }
+
+        @ParameterizedTest
+        @MethodSource("com.fivucsas.identity.application.service.mfa.handler.FaceVerifyMfaStepHandlerTest#answersWithoutLivenessStatement")
+        @DisplayName("ENFORCE: a matching picture without the processor's liveness statement is refused")
+        void enforced_matchWithoutStatement_refused(Map<String, Object> answer) {
+            when(bio.verifyFace(any(), any())).thenReturn(answer);
+
+            MfaStepResult r = handler(true, "ENFORCE").verify(session, user, Map.of("image", IMAGE_B64));
+
+            assertThat(r.valid()).isFalse();
+            assertThat(r.failureReason()).isEqualTo(MfaFailureReasons.FACE_LIVENESS_NOT_PROVEN);
+            FaceLivenessDecision row = recorded();
+            assertThat(row.outcome()).isEqualTo(Outcome.LIVENESS_REFUSED);
+            assertThat(row.evidence()).isEqualTo(Evidence.NONE);
+        }
+
+        @Test
+        @DisplayName("AUDIT: the same answer still signs in, recorded without a proof")
+        void audited_matchWithoutStatement_acceptedWithoutProof() {
+            when(bio.verifyFace(any(), any())).thenReturn(Map.of("verified", true));
+
+            MfaStepResult r = handler(true, "AUDIT").verify(session, user, Map.of("image", IMAGE_B64));
+
+            assertThat(r.valid()).isTrue();
+            assertThat(recorded().evidence()).isEqualTo(Evidence.NONE);
+        }
+
+        @Test
+        @DisplayName("mixed tenants: the same submission is measured for one tenant and stopped for the enforced one")
+        void mixedTenants() {
+            unpaired();
+            UUID enforced = UUID.fromString("22222222-2222-2222-2222-222222222222");
+            FaceVerifyMfaStepHandler h = new FaceVerifyMfaStepHandler(
+                    new ClientSideEmbeddingPolicy(true, ""),
+                    new FaceSampleCheck(bio, new FaceEmbeddingLivenessPolicy("AUDIT", enforced.toString()), audit));
+            embeddingMatches();
+
+            assertThat(h.verify(session, user, Map.of("embedding", EMBEDDING)).valid()).isTrue();
+            when(session.getTenantId()).thenReturn(enforced);
+            assertThat(h.verify(session, user, Map.of("embedding", EMBEDDING)).isChallenge()).isTrue();
+
+            verify(bio, times(1)).verifyEmbedding(any(), any(), any());
+            verify(audit).logFaceLivenessDecision(decision(USER_ID, Event.FACE_EMBEDDING_UNPAIRED,
+                    d -> TENANT_ID.equals(d.tenantId()) && "AUDIT".equals(d.mode())));
+            verify(audit).logFaceLivenessDecision(decision(USER_ID, Event.FACE_IMAGE_REQUIRED,
+                    d -> enforced.equals(d.tenantId()) && "ENFORCE".equals(d.mode())
+                            && d.outcome() == Outcome.IMAGE_REQUESTED));
         }
 
         // ---- OFF ----
@@ -343,11 +457,11 @@ class FaceVerifyMfaStepHandlerTest {
             assertThat(r.valid()).isTrue();
             assertThat(r.isChallenge()).isFalse();
             verify(bio, never()).verifyFace(any(), any());
-            verify(audit).logSecurityEvent(eq(USER_ID.toString()), eq("FACE_EMBEDDING_UNPAIRED"),
-                    eq("10.0.0.9"), contains("userAgent=ua/1.0"));
-            verify(audit).logSecurityEvent(any(), any(), any(), contains("tenantId=" + TENANT_ID));
-            verify(audit).logSecurityEvent(any(), any(), any(), contains("step=2/2"));
-            verify(audit, never()).logSecurityEvent(any(), any(), any(), contains("0.1"));
+            FaceLivenessDecision row = recorded();
+            assertThat(row).isEqualTo(new FaceLivenessDecision(TENANT_ID, USER_ID, Event.FACE_EMBEDDING_UNPAIRED,
+                    Flow.SIGN_IN, "AUDIT", Evidence.NONE, Outcome.ACCEPTED, "NO_PUZZLE", "2/2",
+                    "10.0.0.9", "ua/1.0"));
+            assertThat(row.metadata().toString()).doesNotContain("0.1", "0.2", "0.3");
         }
 
         @Test
@@ -361,7 +475,7 @@ class FaceVerifyMfaStepHandlerTest {
 
             assertThat(r.valid()).isTrue();
             verify(bio, never()).verifyFace(any(), any());
-            verify(audit).logSecurityEvent(any(), eq("FACE_EMBEDDING_UNPAIRED"), any(), anyString());
+            verify(audit).logFaceLivenessDecision(decision(USER_ID, Event.FACE_EMBEDDING_UNPAIRED));
         }
 
         @Test
@@ -373,9 +487,9 @@ class FaceVerifyMfaStepHandlerTest {
             MfaStepResult r = handler(true, "AUDIT").verify(session, user, Map.of("embedding", EMBEDDING));
 
             assertThat(r.valid()).isTrue();
-            verify(audit).logSecurityEvent(eq(USER_ID.toString()), eq("FACE_EMBEDDING_PAIRED"),
-                    eq("10.0.0.9"), contains("pairing=PAIRED"));
-            verify(audit, never()).logSecurityEvent(any(), eq("FACE_EMBEDDING_UNPAIRED"), any(), any());
+            verify(audit).logFaceLivenessDecision(decision(USER_ID, Event.FACE_EMBEDDING_PAIRED,
+                    d -> "10.0.0.9".equals(d.ipAddress()) && "PAIRED".equals(d.binding())));
+            verify(audit, never()).logFaceLivenessDecision(ofEvent(Event.FACE_EMBEDDING_UNPAIRED));
         }
 
         @Test
@@ -387,8 +501,8 @@ class FaceVerifyMfaStepHandlerTest {
             MfaStepResult r = handler(true, "AUDIT").verify(session, user, Map.of("embedding", EMBEDDING));
 
             assertThat(r.valid()).isTrue();
-            verify(audit).logSecurityEvent(eq(USER_ID.toString()), eq("FACE_EMBEDDING_UNPAIRED"),
-                    any(), contains("pairing=PUZZLE_NOT_BOUND"));
+            verify(audit).logFaceLivenessDecision(decision(USER_ID, Event.FACE_EMBEDDING_UNPAIRED,
+                    d -> "PUZZLE_NOT_BOUND".equals(d.binding())));
         }
 
         @Test
@@ -400,8 +514,8 @@ class FaceVerifyMfaStepHandlerTest {
             MfaStepResult r = handler(true, "AUDIT").verify(session, user, Map.of("embedding", EMBEDDING));
 
             assertThat(r.valid()).isTrue();
-            verify(audit).logSecurityEvent(eq(USER_ID.toString()), eq("FACE_EMBEDDING_UNPAIRED"),
-                    any(), contains("pairing=EMBEDDING_MISMATCH"));
+            verify(audit).logFaceLivenessDecision(decision(USER_ID, Event.FACE_EMBEDDING_UNPAIRED,
+                    d -> "EMBEDDING_MISMATCH".equals(d.binding())));
         }
 
         @Test
@@ -410,7 +524,7 @@ class FaceVerifyMfaStepHandlerTest {
             unpaired();
             embeddingMatches();
             doThrow(new RuntimeException("db down"))
-                    .when(audit).logSecurityEvent(any(), any(), any(), any());
+                    .when(audit).logFaceLivenessDecision(any());
 
             MfaStepResult r = handler(true, "AUDIT").verify(session, user, Map.of("embedding", EMBEDDING));
 
@@ -434,10 +548,11 @@ class FaceVerifyMfaStepHandlerTest {
                     .containsEntry("requiredInput", "image")
                     .containsEntry("currentStep", 2)
                     .containsEntry("totalSteps", 2)
-                    .containsEntry("message", "Face verification requires an image capture");
+                    .containsEntry("message", "This sign-in needs a photo from your camera, to check that a live person is there. "
+                            + "Look at the camera and try again.");
             verifyNoInteractions(bio);
-            verify(audit).logSecurityEvent(eq(USER_ID.toString()), eq("FACE_IMAGE_REQUIRED"),
-                    eq("10.0.0.9"), anyString());
+            verify(audit).logFaceLivenessDecision(decision(USER_ID, Event.FACE_IMAGE_REQUIRED,
+                    d -> "10.0.0.9".equals(d.ipAddress())));
         }
 
         @Test
@@ -453,8 +568,7 @@ class FaceVerifyMfaStepHandlerTest {
             assertThat(r.isChallenge()).isFalse();
             verify(bio, times(1)).verifyFace(eq(USER_ID), any());
             verify(bio, never()).verifyEmbedding(any(), any(), any());
-            verify(audit).logSecurityEvent(eq(USER_ID.toString()), eq("FACE_EMBEDDING_REROUTED_TO_IMAGE"),
-                    any(), anyString());
+            verify(audit).logFaceLivenessDecision(decision(USER_ID, Event.FACE_EMBEDDING_REROUTED_TO_IMAGE));
         }
 
         @Test
@@ -493,8 +607,8 @@ class FaceVerifyMfaStepHandlerTest {
 
             assertThat(r.valid()).isTrue();
             verify(bio, never()).verifyFace(any(), any());
-            verify(audit).logSecurityEvent(eq(USER_ID.toString()), eq("FACE_EMBEDDING_PAIRED"),
-                    eq("10.0.0.9"), contains("pairing=PAIRED"));
+            verify(audit).logFaceLivenessDecision(decision(USER_ID, Event.FACE_EMBEDDING_PAIRED,
+                    d -> "10.0.0.9".equals(d.ipAddress()) && "PAIRED".equals(d.binding())));
         }
 
         @Test
@@ -507,8 +621,8 @@ class FaceVerifyMfaStepHandlerTest {
             assertThat(r.isChallenge()).isTrue();
             assertThat(r.challengeResponse()).containsEntry("status", "FACE_IMAGE_REQUIRED");
             verifyNoInteractions(bio);
-            verify(audit).logSecurityEvent(eq(USER_ID.toString()), eq("FACE_IMAGE_REQUIRED"),
-                    any(), contains("pairing=PUZZLE_NOT_BOUND"));
+            verify(audit).logFaceLivenessDecision(decision(USER_ID, Event.FACE_IMAGE_REQUIRED,
+                    d -> "PUZZLE_NOT_BOUND".equals(d.binding())));
         }
 
         @Test
@@ -520,8 +634,8 @@ class FaceVerifyMfaStepHandlerTest {
 
             assertThat(r.isChallenge()).isTrue();
             verifyNoInteractions(bio);
-            verify(audit).logSecurityEvent(eq(USER_ID.toString()), eq("FACE_IMAGE_REQUIRED"),
-                    any(), contains("pairing=EMBEDDING_MISMATCH"));
+            verify(audit).logFaceLivenessDecision(decision(USER_ID, Event.FACE_IMAGE_REQUIRED,
+                    d -> "EMBEDDING_MISMATCH".equals(d.binding())));
         }
 
         @Test
@@ -536,8 +650,8 @@ class FaceVerifyMfaStepHandlerTest {
             assertThat(r.valid()).isTrue();
             verify(bio, times(1)).verifyFace(eq(USER_ID), any());
             verify(bio, never()).verifyEmbedding(any(), any(), any());
-            verify(audit).logSecurityEvent(eq(USER_ID.toString()), eq("FACE_EMBEDDING_REROUTED_TO_IMAGE"),
-                    any(), contains("pairing=EMBEDDING_MISMATCH"));
+            verify(audit).logFaceLivenessDecision(decision(USER_ID, Event.FACE_EMBEDDING_REROUTED_TO_IMAGE,
+                    d -> "EMBEDDING_MISMATCH".equals(d.binding())));
         }
 
         @Test
@@ -571,9 +685,9 @@ class FaceVerifyMfaStepHandlerTest {
         @DisplayName("ENFORCE via the canary list for this tenant while the global mode is AUDIT → challenge")
         void enforce_viaCanary() {
             unpaired();
-            FaceVerifyMfaStepHandler h = new FaceVerifyMfaStepHandler(bio,
+            FaceVerifyMfaStepHandler h = new FaceVerifyMfaStepHandler(
                     new ClientSideEmbeddingPolicy(true, ""),
-                    new FaceEmbeddingLivenessPolicy("AUDIT", TENANT_ID.toString()), audit);
+                    new FaceSampleCheck(bio, new FaceEmbeddingLivenessPolicy("AUDIT", TENANT_ID.toString()), audit));
 
             MfaStepResult r = h.verify(session, user, Map.of("embedding", EMBEDDING));
 
@@ -581,9 +695,20 @@ class FaceVerifyMfaStepHandlerTest {
             verifyNoInteractions(bio);
         }
 
+        /** A picture leaves exactly one row, except when the rule is OFF. */
+        private void assertRecordedAsPicture(String mode) {
+            if ("OFF".equals(mode)) {
+                verifyNoInteractions(audit);
+            } else {
+                assertThat(recorded()).isEqualTo(new FaceLivenessDecision(TENANT_ID, USER_ID,
+                        Event.FACE_IMAGE_CHECKED, Flow.SIGN_IN, mode, Evidence.PHOTO_CHECK, Outcome.ACCEPTED,
+                        null, "2/2", "10.0.0.9", "ua/1.0"));
+            }
+        }
+
         @ParameterizedTest
         @ValueSource(strings = {"OFF", "AUDIT", "ENFORCE"})
-        @DisplayName("image-only payload → identical image path in every mode, no audit")
+        @DisplayName("image-only payload → identical image path in every mode, recorded unless OFF")
         void imagePath_identicalInEveryMode(String mode) {
             imageMatches();
 
@@ -592,7 +717,7 @@ class FaceVerifyMfaStepHandlerTest {
             assertThat(r.valid()).isTrue();
             verify(bio, times(1)).verifyFace(eq(USER_ID), any());
             verify(bio, never()).verifyEmbedding(any(), any(), any());
-            verifyNoInteractions(audit);
+            assertRecordedAsPicture(mode);
         }
 
         @ParameterizedTest
@@ -609,7 +734,7 @@ class FaceVerifyMfaStepHandlerTest {
 
         @ParameterizedTest
         @ValueSource(strings = {"OFF", "AUDIT", "ENFORCE"})
-        @DisplayName("malformed embedding → falls through to the image path in every mode, no audit")
+        @DisplayName("malformed embedding → falls through to the image path in every mode, recorded as a picture")
         void malformedEmbedding_fallsThrough(String mode) {
             imageMatches();
 
@@ -619,7 +744,7 @@ class FaceVerifyMfaStepHandlerTest {
             assertThat(r.valid()).isTrue();
             verify(bio, times(1)).verifyFace(eq(USER_ID), any());
             verify(bio, never()).verifyEmbedding(any(), any(), any());
-            verifyNoInteractions(audit);
+            assertRecordedAsPicture(mode);
         }
 
         @ParameterizedTest
@@ -633,7 +758,7 @@ class FaceVerifyMfaStepHandlerTest {
 
             assertThat(r.valid()).isTrue();
             assertThat(r.isChallenge()).isFalse();
-            verifyNoInteractions(audit);
+            assertRecordedAsPicture(mode);
         }
     }
 }

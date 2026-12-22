@@ -3,7 +3,10 @@ package com.fivucsas.identity.infrastructure.adapter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.client.MockRestServiceServer;
@@ -19,6 +22,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 /**
@@ -881,5 +885,25 @@ class BiometricServiceAdapterTest {
 
         assertThat(result).containsEntry("success", false).doesNotContainKey("notEnrolled");
         mockServer.verify();
+    }
+
+    @ParameterizedTest(name = "{0} {1} -> {2}")
+    @CsvSource(delimiter = '|', quoteCharacter = '`', nullValues = "null", value = {
+            "400 | {\"detail\":{\"error_code\":\"LIVENESS_FAILED\",\"score\":12.0}} | LIVENESS_FAILED",
+            "403 | {\"error_code\":\"SPOOF_DETECTED\",\"message\":\"x\"}             | SPOOF_DETECTED",
+            "403 | {\"detail\":{\"error_code\":\"ANTISPOOF_BLOCKED\"}}              | ANTISPOOF_BLOCKED",
+            "400 | {\"detail\":\"File must be an image\"}                         | null",
+            "400 | not json                                                       | null",
+            "500 | {\"error_code\":\"INTERNAL_SERVER_ERROR\"}                      | SERVICE_FAILED"})
+    @DisplayName("verifyFace keeps the processor's cause of a refusal, and never a verdict")
+    void verifyFace_keepsTheCause(int status, String body, String expectedCode) {
+        mockServer.expect(requestTo(BIO_URL + "/verify"))
+                .andRespond(withStatus(HttpStatus.valueOf(status)).body(body)
+                        .contentType(MediaType.APPLICATION_JSON));
+
+        Map<String, Object> result = adapter.verifyFace(USER_ID, imageFile);
+
+        assertThat(result).containsEntry("success", false).doesNotContainKey("verified");
+        assertThat(result.get("error_code")).isEqualTo(expectedCode);
     }
 }

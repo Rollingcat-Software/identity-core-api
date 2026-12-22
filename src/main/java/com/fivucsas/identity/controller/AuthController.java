@@ -1,5 +1,9 @@
 package com.fivucsas.identity.controller;
 
+import com.fivucsas.identity.application.service.liveness.FaceSampleCheck;
+import com.fivucsas.identity.application.service.liveness.FaceVerdict;
+import com.fivucsas.identity.application.service.mfa.MfaFailureNotice;
+import com.fivucsas.identity.infrastructure.multitenancy.TenantContext;
 import com.fivucsas.identity.application.dto.command.AuthenticateUserCommand;
 import com.fivucsas.identity.application.dto.command.LogoutCommand;
 import com.fivucsas.identity.application.dto.command.RefreshTokenCommand;
@@ -29,7 +33,6 @@ import com.fivucsas.identity.infrastructure.email.OtpPurpose;
 import com.fivucsas.identity.infrastructure.otp.OtpService;
 import com.fivucsas.identity.infrastructure.sms.SmsService;
 import com.fivucsas.identity.infrastructure.sms.VerifiableSmsService;
-import com.fivucsas.identity.infrastructure.web.InMemoryMultipartFile;
 import com.fivucsas.identity.domain.repository.UserRepository;
 import com.fivucsas.identity.domain.exception.OtpAttemptsExhaustedException;
 import com.fivucsas.identity.domain.exception.UserNotFoundException;
@@ -48,7 +51,6 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.web.multipart.MultipartFile;
 
 import com.fivucsas.identity.application.port.output.PuzzleSessionGuardPort;
 import com.fivucsas.identity.application.port.output.TokenGenerationPort;
@@ -98,6 +100,7 @@ public class AuthController {
     private final AuthFlowRepositoryPort authFlowRepository;
     private final TotpService totpService;
     private final BiometricServicePort biometricService;
+    private final FaceSampleCheck faceSampleCheck;
     private final WebAuthnService webAuthnService;
     private final org.springframework.data.redis.core.StringRedisTemplate redisTemplate;
     private final MfaSessionRepository mfaSessionRepository;
@@ -596,6 +599,7 @@ public class AuthController {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", "Unknown auth method: " + method));
         }
 
+        MfaFailureNotice notice = null;
         try {
             boolean valid = switch (methodType) {
                 case TOTP -> {
@@ -629,30 +633,11 @@ public class AuthController {
                     // Cache the user-id once — keeps the entity.User boundary surface
                     // (ArchUnit UserDomainBoundaryTest) to a single call site for FACE.
                     java.util.UUID faceUserId = user.getId();
-                    byte[] imageBytes = java.util.Base64.getDecoder().decode(
-                            image.contains(",") ? image.substring(image.indexOf(",") + 1) : image);
-                    MultipartFile faceFile = new InMemoryMultipartFile(
-                            "file", "face.jpg", "image/jpeg", imageBytes);
-                    Map<String, Object> faceResult = biometricService.verifyFace(faceUserId, faceFile);
-                    // Check spoof detection
-                    String errorCode2fa = faceResult.get("error_code") instanceof String ec ? ec : null;
-                    if ("SPOOF_DETECTED".equals(errorCode2fa)) {
-                        log.warn("AUDIT: 2FA face spoof detected — userId={}, ip={}",
-                                faceUserId, getClientIP(httpRequest));
-                        yield false;
-                    }
-                    // SECURITY (P0-#10): trust ONLY the bio processor's `verified` field.
-                    // No client-side confidence fallback — the bio processor already
-                    // applies adaptive aging thresholds (VERIFICATION_THRESHOLD_AGED_*).
-                    // See INVESTIGATION_FAILOPEN_2026-05-07.md F3.
-                    Object verified2fa = faceResult.get("verified");
-                    if (verified2fa == null) {
-                        log.error("AUDIT: 2FA face verify missing `verified` field — userId={}, ip={}, rejecting",
-                                faceUserId, getClientIP(httpRequest));
-                        yield false;
-                    }
-                    yield Boolean.TRUE.equals(verified2fa)
-                            || "true".equalsIgnoreCase(String.valueOf(verified2fa));
+                    FaceVerdict verdict = faceSampleCheck.picture(new FaceSampleCheck.Attempt(
+                            TenantContext.getCurrentTenant(), faceUserId, null,
+                            getClientIP(httpRequest), getUserAgent(httpRequest)), image);
+                    notice = MfaFailureNotice.forReason(verdict.failureReason());
+                    yield verdict.accepted();
                 }
                 case VOICE -> {
                     String voiceData = (String) data.get("voiceData");
@@ -727,8 +712,9 @@ public class AuthController {
                 // P1 hygiene 2026-05-07: failed 2FA verification is an auth
                 // failure → HTTP 401 (was 200/success:false, hiding from
                 // 4xx-rate observability).
-                return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                        .body(Map.of("success", false, "message", "Verification failed for " + method));
+                return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(notice == null
+                        ? Map.of("success", false, "message", "Verification failed for " + method)
+                        : Map.of("success", false, "message", notice.message(), "errorCode", notice.name()));
             }
         } catch (OtpAttemptsExhaustedException e) {
             // SECURITY_REVIEW / BACKEND_REVIEW 2026-05-12 §OTP-exhausted —

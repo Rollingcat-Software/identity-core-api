@@ -365,7 +365,11 @@ binding passed on EXACTLY this embedding (the PUZZLE pins its SHA-256 in
 the tenant; a liveness-only or non-attested bound PUZZLE, or a different vector, is unpaired).
 The ENFORCE enroll exemption for another user needs TENANT_ADMIN/ROOT + `biometric:enroll` +
 `canManageUser(subject)`; the permission alone (seeded USER role has it) is not enough. The enroll mode is decided on the principal's tenant, never the body
-`tenant_id`. AUDIT only audits (`FACE_EMBEDDING_UNPAIRED` / `FACE_EMBEDDING_PAIRED`); ENFORCE re-routes an unpaired embedding to the image path when
+`tenant_id`. Every face sign-in check goes through `FaceSampleCheck` (never call
+`verifyFace`/`verifyEmbedding` from a new sign-in path) and writes one `FaceLivenessDecision`
+audit row with its outcome; `GET /api/v1/admin/face-liveness/report(.csv)` counts them per tenant
+and day and advises when to enforce or go back (`FaceLivenessReadiness`). AUDIT only records; ENFORCE
+needs bio's own `liveness` statement for a picture and re-routes an unpaired embedding to the image path when
 the payload also has an image, else returns the non-terminal `FACE_IMAGE_REQUIRED` status
 (no strike/advance), and refuses a self-service embedding enroll with 409
 `FACE_IMAGE_REQUIRED`. Do not set ENFORCE before the web-app handles that status and the

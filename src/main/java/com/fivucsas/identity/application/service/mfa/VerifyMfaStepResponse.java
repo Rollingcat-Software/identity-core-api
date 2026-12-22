@@ -51,6 +51,22 @@ public record VerifyMfaStepResponse(Status status, Map<String, Object> body) {
         return new VerifyMfaStepResponse(Status.OK, body);
     }
 
+    /**
+     * Adds the person-facing explanation of a failed step, when there is one for this
+     * reason: {@code errorCode} for the client's translation and a readable
+     * {@code message}. Everything else in the body stays as it is.
+     */
+    public VerifyMfaStepResponse explainedBy(String failureReason) {
+        MfaFailureNotice notice = MfaFailureNotice.forReason(failureReason);
+        if (notice == null) {
+            return this;
+        }
+        Map<String, Object> explained = new LinkedHashMap<>(body);
+        explained.put("errorCode", notice.name());
+        explained.put("message", notice.message());
+        return new VerifyMfaStepResponse(status, explained);
+    }
+
     public static VerifyMfaStepResponse error(String message) {
         return new VerifyMfaStepResponse(Status.OK,
                 Map.of("status", "ERROR", "message", message));
