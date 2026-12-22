@@ -63,6 +63,24 @@ class AuditLogAdapterTest {
         lenient().when(userRepository.existsById(any())).thenReturn(true);
     }
 
+    @Test
+    @DisplayName("logUserHardPurged records the account as resource and joins the caller's transaction only")
+    void logUserHardPurged_WhenCalled_ShouldRecordTheAccountInTheCallersTransaction() throws Exception {
+        lenient().when(userRepository.existsById(any())).thenReturn(false);
+
+        adapter.logUserHardPurged(userId.toString(), "userId=" + userId);
+
+        AuditLog saved = captureSaved();
+        assertThat(saved.getAction()).isEqualTo("USER_HARD_PURGED");
+        assertThat(saved.getResourceId()).isEqualTo(userId);
+        assertThat(saved.getUserId()).isNull();
+        assertThat(saved.getTenantId()).isEqualTo(AuditLogAdapter.SYSTEM_TENANT_ID);
+        assertThat(saved.getMetadata()).containsEntry("details", "userId=" + userId);
+        assertThat(AuditLogAdapter.class.getMethod("logUserHardPurged", String.class, String.class)
+                .getAnnotation(org.springframework.transaction.annotation.Transactional.class).propagation())
+                .isEqualTo(org.springframework.transaction.annotation.Propagation.MANDATORY);
+    }
+
     @Nested
     @DisplayName("User-scoped events resolve tenant_id from the user record")
     class UserScopedEvents {

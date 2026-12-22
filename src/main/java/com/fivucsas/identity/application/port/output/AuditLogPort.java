@@ -89,6 +89,16 @@ public interface AuditLogPort {
     void logSecurityEvent(String userId, String eventType, String ipAddress, String details);
 
     /**
+     * Records that an account was permanently purged, in the caller's transaction and only
+     * there: the entry and the deletion are committed together or not at all, so an entry
+     * never names an account that still exists and no account disappears without an entry.
+     *
+     * @param userId  the purged account; becomes the entry's {@code resource_id}
+     * @param details human-readable summary stored under {@code metadata.details}
+     */
+    void logUserHardPurged(String userId, String details);
+
+    /**
      * Logs a tenant-management lifecycle event (tenant CRUD, status change,
      * email-domain CRUD) with a CLEAN actor-vs-resource separation.
      *

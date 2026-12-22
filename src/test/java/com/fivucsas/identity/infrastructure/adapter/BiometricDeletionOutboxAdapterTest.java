@@ -37,6 +37,16 @@ class BiometricDeletionOutboxAdapterTest {
     }
 
     @Test
+    @DisplayName("enqueueFinal renews an order that already exists")
+    void enqueueFinal_WhenCalled_ShouldInsertOrRenew() {
+        UUID userId = UUID.randomUUID();
+
+        adapter.enqueueFinal(userId, Method.VOICE);
+
+        verify(repository).insertOrRenew(any(), eq(userId), eq("VOICE"));
+    }
+
+    @Test
     @DisplayName("markFailed truncates last_error to the column width")
     void markFailed_truncates() {
         UUID id = UUID.randomUUID();

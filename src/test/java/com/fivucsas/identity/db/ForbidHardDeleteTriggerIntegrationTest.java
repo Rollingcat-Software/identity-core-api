@@ -110,7 +110,7 @@ class ForbidHardDeleteTriggerIntegrationTest {
         UUID tenantId = seedTenant();
         UUID userId = seedUser(tenantId, "purge-allowed@example.com");
 
-        // Single TX: SET LOCAL + DELETE — emulates SoftDeletePurgeJob.purgeBatch().
+        // Single TX: SET LOCAL + DELETE — emulates SoftDeletePurgeJob.
         jdbc.execute((java.sql.Connection conn) -> {
             boolean prevAuto = conn.getAutoCommit();
             conn.setAutoCommit(false);

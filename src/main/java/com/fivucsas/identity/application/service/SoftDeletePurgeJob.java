@@ -2,7 +2,7 @@ package com.fivucsas.identity.application.service;
 
 import com.fivucsas.identity.application.port.output.AuditLogPort;
 import com.fivucsas.identity.application.port.output.BiometricDeletionOutboxPort;
-import com.fivucsas.identity.entity.User;
+import com.fivucsas.identity.application.service.transaction.TransactionRunner;
 import com.fivucsas.identity.repository.UserRepository;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
@@ -10,19 +10,18 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.data.domain.Page;
+import org.springframework.core.NestedExceptionUtils;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -35,23 +34,27 @@ import java.util.UUID;
  *
  * <p>Cascade strategy:
  * <ul>
- *   <li>Most user-related tables declare {@code ON DELETE CASCADE} (V11, V16, V18, V19,
- *       V22, V30, V6) so deleting the user removes enrollments, sessions, devices,
- *       WebAuthn credentials, API keys, NFC cards, MFA sessions and refresh tokens.</li>
+ *   <li>Most user-related tables declare {@code ON DELETE CASCADE}, so their rows go with
+ *       the account.</li>
+ *   <li>Some references have no delete rule (invitations, role grants, auth and verification
+ *       sessions, ...). An account that one of them still points at cannot be deleted; it is
+ *       reported and tried again on the next run. {@code SoftDeletePurgeIT} holds the full,
+ *       checked list of what the schema does with each reference.</li>
  *   <li>Biometric templates (face/voice) live in biometric-processor, outside this DB:
- *       a FACE + VOICE row is enqueued in {@code biometric_deletion_outbox} (V87,
- *       idempotent, no FK so it survives the purge) and drained by
- *       {@code BiometricDeletionOutboxWorker}.</li>
- *   <li>{@code audit_logs.user_id} is {@code ON DELETE SET NULL} (V5) — audit history
- *       persists per regulatory requirement (SOC2 / ISO 27001 / KVKK 7-year
- *       retention), with the user reference nulled.</li>
+ *       a FACE + VOICE order is written to {@code biometric_deletion_outbox} (V87, no FK so
+ *       it survives the purge) and drained by {@code BiometricDeletionOutboxWorker}.</li>
+ *   <li>{@code audit_logs} has no foreign key to {@code users} since it was partitioned
+ *       (V40): audit history stays, including the id of the purged account.</li>
  * </ul>
  *
  * <p>Safety:
  * <ul>
  *   <li>Feature-flagged ({@code app.purge.softDelete.enabled}, default false).</li>
- *   <li>Processes in batches of 100 to keep transactions short.</li>
- *   <li>Emits {@code USER_HARD_PURGED} audit event per user and a summary log line.</li>
+ *   <li>One transaction per account: the template deletion order, the deletion and the
+ *       {@code USER_HARD_PURGED} audit entry are committed together or not at all, and an
+ *       account that fails never affects another one.</li>
+ *   <li>Whether an account may be purged is checked again, under a row lock, in the
+ *       transaction that deletes it; an account restored in the meantime is left alone.</li>
  * </ul>
  */
 @Service
@@ -62,13 +65,13 @@ public class SoftDeletePurgeJob {
     /** 30-day retention window before a soft-deleted user is permanently purged. */
     public static final Duration RETENTION_WINDOW = Duration.ofDays(30);
 
-    /** Batch size for iterative deletion — keeps individual transactions short. */
-    private static final int BATCH_SIZE = 100;
+    /** Most ids a dry run lists, so a large backlog cannot exhaust the caller's memory. */
+    private static final int DRY_RUN_LIMIT = 1000;
 
     private final UserRepository userRepository;
     private final AuditLogPort auditLogPort;
     private final BiometricDeletionOutboxPort biometricDeletionOutbox;
-    private final PlatformTransactionManager transactionManager;
+    private final TransactionRunner transactions;
 
     @PersistenceContext
     private EntityManager entityManager;
@@ -95,7 +98,8 @@ public class SoftDeletePurgeJob {
             return;
         }
         PurgeResult result = purge();
-        log.info("Soft-delete purge complete: purged={}, cutoff={}", result.purged(), result.cutoff());
+        log.info("Soft-delete purge complete: purged={}, skipped={}, failed={}, cutoff={}",
+                result.purged(), result.skipped(), result.failed(), result.cutoff());
     }
 
     /**
@@ -106,110 +110,91 @@ public class SoftDeletePurgeJob {
     public PurgeResult purge() {
         if (!enabled) {
             log.warn("purge() invoked with feature flag disabled — returning 0");
-            return new PurgeResult(Instant.now().minus(RETENTION_WINDOW), 0, List.of());
+            return new PurgeResult(Instant.now().minus(RETENTION_WINDOW), List.of(), 0, 0);
         }
         Instant cutoff = Instant.now().minus(RETENTION_WINDOW);
-        int purged = 0;
-        List<UUID> purgedIds = new ArrayList<>();
-        // purgeBatch() runs in its own transaction per batch. A programmatic template is
-        // used because a self-invocation would bypass the Spring proxy and run the native
-        // "SET LOCAL" / delete statements with no transaction (TransactionRequiredException).
-        TransactionTemplate batchTx = new TransactionTemplate(transactionManager);
-        batchTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-
-        while (true) {
-            Page<User> batch = userRepository.findPurgeCandidates(
-                cutoff, PageRequest.of(0, BATCH_SIZE));
-            if (batch.isEmpty()) {
-                break;
-            }
-            List<User> users = batch.getContent();
-            Integer done = batchTx.execute(status -> purgeBatch(users, purgedIds));
-            int batchPurged = done == null ? 0 : done;
-            purged += batchPurged;
-            if (batchPurged < BATCH_SIZE) {
-                break;   // fewer than batch-size means we've drained the set
+        List<UUID> purged = new ArrayList<>();
+        int skipped = 0;
+        int failed = 0;
+        // The ids are read once, so every account is tried exactly once per run and accounts
+        // that cannot be purged never keep the later ones from their turn.
+        for (UUID userId : userRepository.findPurgeCandidateIds(cutoff, Pageable.unpaged())) {
+            try {
+                if (transactions.inNewTransaction(effects -> purgeAccount(userId, cutoff))) {
+                    purged.add(userId);
+                    log.info("Purged account {}", userId);
+                } else {
+                    skipped++;
+                    log.warn("Account {} not purged: it was restored or purged since the run started, is being "
+                            + "changed right now, or is marked deleted while its status is ACTIVE", userId);
+                }
+            } catch (RuntimeException e) {
+                failed++;
+                log.error("Account {} not purged, nothing of it was changed; the next run tries again: {}",
+                        userId, reason(e));
+                log.debug("Purge failure of account {}", userId, e);
             }
         }
-
-        return new PurgeResult(cutoff, purged, purgedIds);
+        return new PurgeResult(cutoff, purged, skipped, failed);
     }
 
     /**
-     * Lists users that WOULD be purged by {@link #purge()} at the current instant.
+     * Lists users that are due for {@link #purge()} at the current instant.
      * Does not modify any rows and ignores the feature flag — useful for dry-run
      * verification before operators enable the job in production.
      */
     @Transactional(readOnly = true)
     public DryRunResult dryRun() {
         Instant cutoff = Instant.now().minus(RETENTION_WINDOW);
-        // Cap the inspected set so an unexpectedly large backlog doesn't OOM the caller.
-        Page<User> page = userRepository.findPurgeCandidates(cutoff, PageRequest.of(0, 1000));
-        List<UUID> ids = page.getContent().stream().map(User::getId).toList();
-        return new DryRunResult(cutoff, page.getTotalElements(), ids);
+        return new DryRunResult(cutoff, userRepository.countPurgeCandidates(cutoff),
+                userRepository.findPurgeCandidateIds(cutoff, PageRequest.of(0, DRY_RUN_LIMIT)));
     }
 
     /**
-     * Deletes a batch of users. Must be called inside a transaction (see {@link #purge()},
-     * which wraps each batch in a {@code REQUIRES_NEW} transaction so a failure in one
-     * batch doesn't poison the whole purge run).
+     * Purges one account in the transaction that {@link #purge()} opened for it.
+     *
+     * @return false when the account may not be purged (any more); nothing was written then
      */
-    int purgeBatch(List<User> users, List<UUID> purgedIdsOut) {
-        // Bypass V53 forbid_hard_delete trigger for this legitimate GDPR Art. 17 / KVKK
-        // hard-purge transaction. SET LOCAL is automatically reset at TX commit/rollback,
-        // so the bypass cannot leak into other sessions or other TXs in this thread.
-        // PostgreSQL SET does not accept parameters through prepared statements, so we
-        // use a hard-coded literal — no user input ever flows here.
-        entityManager.createNativeQuery("SET LOCAL app.allow_hard_delete = 'on'")
-                .executeUpdate();
-
-        int purged = 0;
-        for (User user : users) {
-            try {
-                UUID userId = user.getId();
-                String emailSnapshot = user.getEmail();  // snapshot before delete for audit
-                // CRITICAL: User entity carries @SQLDelete (PR #70) which rewrites JPA
-                // delete() into a soft-delete UPDATE. Calling userRepository.delete(user)
-                // here would re-stamp deleted_at/status and cause the purge loop to
-                // rediscover the same rows forever. Use the native hardDeleteById
-                // escape hatch added on UserRepository for this purpose.
-                // Belt-and-braces: make sure a biometric-template deletion intent
-                // exists BEFORE the identity row disappears (covers users
-                // soft-deleted before the V87 outbox shipped). Idempotent — a
-                // no-op when deleteUser() already enqueued. The outbox has no FK
-                // to users, so the hard delete below never cascades it away.
-                for (BiometricDeletionOutboxPort.Method method : BiometricDeletionOutboxPort.Method.values()) {
-                    biometricDeletionOutbox.enqueue(userId, method);
-                }
-                int rows = userRepository.hardDeleteById(userId);
-                userRepository.flush();   // force the FK cascades to run inside this tx
-                if (rows == 0) {
-                    log.warn("Hard purge of user {} affected 0 rows — skipping audit and continuing.", userId);
-                    continue;
-                }
-                auditLogPort.logSecurityEvent(
-                    null,  // actor is the system scheduler, not a user
-                    "USER_HARD_PURGED",
-                    null,
-                    String.format("userId=%s, email=%s, deletedAt=%s",
-                        userId, emailSnapshot, user.getDeletedAt()));
-                purgedIdsOut.add(userId);
-                purged++;
-            } catch (Exception e) {
-                // Per-user failure — log and continue so one bad row doesn't block the whole
-                // batch. The retention window is generous enough that we can retry tomorrow.
-                log.error("Failed to purge user {}: {}", user.getId(), e.getMessage(), e);
-            }
+    private boolean purgeAccount(UUID userId, Instant cutoff) {
+        Optional<UserRepository.PurgeSnapshot> account = userRepository.lockForPurge(userId, cutoff);
+        if (account.isEmpty()) {
+            return false;
         }
-        return purged;
+        for (BiometricDeletionOutboxPort.Method method : BiometricDeletionOutboxPort.Method.values()) {
+            biometricDeletionOutbox.enqueueFinal(userId, method);
+        }
+        // Lets this transaction, and only this one, pass the V53 trigger. SET takes no bind
+        // parameters, so the statement is a literal; no input ever flows into it.
+        entityManager.createNativeQuery("SET LOCAL app.allow_hard_delete = 'on'").executeUpdate();
+        if (userRepository.hardDeleteIfPurgeable(userId, cutoff) != 1) {
+            throw new IllegalStateException("the locked account was not deleted");
+        }
+        auditLogPort.logUserHardPurged(userId.toString(), String.format("userId=%s, email=%s, deletedAt=%s",
+                userId, account.get().getEmail(), account.get().getDeletedAt()));
+        return true;
+    }
+
+    /** The database's own words (they name the blocking table) on one log line. */
+    private static String reason(RuntimeException e) {
+        return String.valueOf(NestedExceptionUtils.getMostSpecificCause(e).getMessage()).replaceAll("\\s+", " ");
     }
 
     public boolean isEnabled() {
         return enabled;
     }
 
-    /** Result of a completed purge run. */
-    public record PurgeResult(Instant cutoff, int purged, List<UUID> purgedIds) {}
+    /**
+     * Result of a completed purge run.
+     *
+     * @param purgedIds accounts that are gone
+     * @param skipped   candidates that may not be purged (any more)
+     * @param failed    candidates whose deletion was rolled back
+     */
+    public record PurgeResult(Instant cutoff, List<UUID> purgedIds, int skipped, int failed) {
+        public int purged() {
+            return purgedIds.size();
+        }
+    }
 
     /** Result of a dry-run inspection (no rows modified). */
     public record DryRunResult(Instant cutoff, long candidateCount, List<UUID> candidateIds) {}
