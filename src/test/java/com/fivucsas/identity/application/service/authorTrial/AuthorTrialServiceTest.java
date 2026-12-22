@@ -1,6 +1,8 @@
 package com.fivucsas.identity.application.service.authorTrial;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Event;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Outcome;
 import com.fivucsas.identity.application.dto.response.AuthenticationResponse;
 import com.fivucsas.identity.application.port.input.AuthenticateUserUseCase;
 import com.fivucsas.identity.application.port.input.AuthorTrialUseCase;
@@ -39,6 +41,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
+import static com.fivucsas.identity.domain.model.liveness.Decisions.decision;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -349,9 +352,8 @@ class AuthorTrialServiceTest {
 
         assertThat(view.enrolled()).isTrue();
         verify(biometricService).enrollEmbedding(eq(TENANT.toString()), eq(P1_USER), any());
-        verify(auditLogPort).logSecurityEvent(eq(P1_USER.toString()),
-                eq(AuthorTrialService.EVENT_ENROLL_UNPAIRED), isNull(),
-                org.mockito.ArgumentMatchers.contains("tenantId=" + TENANT));
+        verify(auditLogPort).logFaceLivenessDecision(decision(P1_USER, Event.FACE_EMBEDDING_ENROLL_UNPAIRED,
+                d -> TENANT.equals(d.tenantId()) && d.outcome() == Outcome.ACCEPTED));
     }
 
     @Test
@@ -368,9 +370,8 @@ class AuthorTrialServiceTest {
                 .isEqualTo("TRIAL_ENROLL_IMAGE_REQUIRED");
         verify(biometricService, never()).enrollEmbedding(any(), any(), any());
         verify(manageEnrollmentUseCase, never()).completeEnrollment(any(), any(), anyString());
-        verify(auditLogPort).logSecurityEvent(eq(P1_USER.toString()),
-                eq(AuthorTrialService.EVENT_IMAGE_REQUIRED), isNull(),
-                org.mockito.ArgumentMatchers.contains("mode=enforce"));
+        verify(auditLogPort).logFaceLivenessDecision(decision(P1_USER, Event.FACE_IMAGE_REQUIRED,
+                d -> "ENFORCE".equals(d.mode()) && d.outcome() == Outcome.IMAGE_REQUESTED));
     }
 
     @Test

@@ -396,7 +396,7 @@ public class VerifyMfaStepService {
                     session.getCurrentStep(),
                     session.getTotalSteps(),
                     req.method(),
-                    completedMethods);
+                    completedMethods).explainedBy(reason);
         }
 
         // Step verified — advance session.

@@ -2544,6 +2544,33 @@
         "title": "LivenessCheckResponse",
         "type": "object"
       },
+      "LivenessEvidence": {
+        "description": "The processor's own statement that it checked the picture for a live person.",
+        "properties": {
+          "backend": {
+            "description": "Liveness backend that decided",
+            "title": "Backend",
+            "type": "string"
+          },
+          "checked": {
+            "description": "False when the check could not run (for example the anti-spoof model is missing)",
+            "title": "Checked",
+            "type": "boolean"
+          },
+          "is_live": {
+            "description": "The verdict of the check",
+            "title": "Is Live",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "checked",
+          "is_live",
+          "backend"
+        ],
+        "title": "LivenessEvidence",
+        "type": "object"
+      },
       "LivenessResponse": {
         "description": "Liveness check response.",
         "example": {
@@ -3947,6 +3974,11 @@
         "example": {
           "confidence": 0.87,
           "distance": 0.13,
+          "liveness": {
+            "backend": "uniface",
+            "checked": true,
+            "is_live": true
+          },
           "message": "Face verified successfully",
           "threshold": 0.6,
           "verified": true
@@ -4003,6 +4035,17 @@
             ],
             "description": "Optional single-frame Eye Aspect Ratio liveness observation from spoof_detector.infrastructure.analyzers.blink_analyzer. Populated only when ANTISPOOF_EAR_VETO_ENABLED=true. When 'eyes_closed' is True AND ANTISPOOF_BLOCK_ENFORCE is true, the route returns 403 instead of attaching the verdict here.",
             "title": "Ear Liveness"
+          },
+          "liveness": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LivenessEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What this request proved about a live person. Set by POST /verify, which checks the picture before it compares faces. Null on POST /verify-embedding: without a picture nothing was checked, so a caller must not read a match as a live person."
           },
           "message": {
             "description": "Human-readable message",

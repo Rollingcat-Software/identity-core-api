@@ -1,6 +1,7 @@
 package com.fivucsas.identity.infrastructure.adapter;
 
 import com.fivucsas.identity.application.port.output.AuditLogPort;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision;
 import com.fivucsas.identity.entity.AuditLog;
 import com.fivucsas.identity.infrastructure.audit.AuditEscape;
 import com.fivucsas.identity.repository.AuditLogRepository;
@@ -123,6 +124,16 @@ public class AuditLogAdapter implements AuditLogPort {
         log.info("AUDIT: Security event — userId={}, type={}, ip={}, details={}", userId, eventType, ipAddress, details);
         saveAuditLog(eventType, "SECURITY", userId, true, ipAddress,
                 Map.of("details", details != null ? details : ""));
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void logFaceLivenessDecision(FaceLivenessDecision decision) {
+        String userId = decision.userId() != null ? decision.userId().toString() : null;
+        log.info("AUDIT: Face liveness decision — type={}, userId={}, {}",
+                decision.event(), userId, decision.metadata());
+        saveAuditLogWithTenant(decision.event().name(), "SECURITY", userId, true,
+                decision.ipAddress(), decision.userAgent(), decision.metadata(), decision.tenantId());
     }
 
     @Override

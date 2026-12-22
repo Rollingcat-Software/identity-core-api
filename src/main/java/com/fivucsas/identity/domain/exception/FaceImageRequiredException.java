@@ -15,6 +15,7 @@ public class FaceImageRequiredException extends DomainException {
     public static final String ERROR_CODE = "FACE_IMAGE_REQUIRED";
 
     public FaceImageRequiredException() {
-        super("Face enrollment requires an image capture", ERROR_CODE);
+        super("Your organisation needs a photo from the camera to register your face, "
+                + "so that a live person can be checked. Take a new photo and try again.", ERROR_CODE);
     }
 }

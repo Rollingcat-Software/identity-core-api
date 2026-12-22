@@ -11,6 +11,8 @@ public final class MfaFailureReasons {
     public static final String FACE_MISMATCH = "face_mismatch";
     /** The biometric processor flagged the capture as a presentation attack. */
     public static final String FACE_SPOOF_DETECTED = "face_spoof_detected";
+    /** The picture did not prove a live person, or no such proof was stated (enforced tenants). */
+    public static final String FACE_LIVENESS_NOT_PROVEN = "face_liveness_not_proven";
     /** The biometric processor answered without a {@code verified} verdict (fail-closed). */
     public static final String FACE_VERIFIER_NO_VERDICT = "face_verifier_no_verdict";
     /** Neither a face image nor a usable embedding was submitted. */

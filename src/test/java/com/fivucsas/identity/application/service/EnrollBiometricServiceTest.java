@@ -1,5 +1,8 @@
 package com.fivucsas.identity.application.service;
 
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Event;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Flow;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Outcome;
 import com.fivucsas.identity.application.dto.command.EnrollBiometricCommand;
 import com.fivucsas.identity.application.dto.response.BiometricResponse;
 import com.fivucsas.identity.application.port.input.ManageEnrollmentUseCase;
@@ -30,6 +33,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
+import static com.fivucsas.identity.domain.model.liveness.Decisions.decision;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -719,9 +723,8 @@ class EnrollBiometricServiceTest {
             BiometricResponse response = enrollBiometricService.execute(commandWithTenants(CANARY, OTHER));
 
             assertThat(response.isSuccess()).isTrue();
-            verify(auditLogPort).logSecurityEvent(eq(userId.toString()),
-                eq("FACE_EMBEDDING_ENROLL_UNPAIRED"), eq(null),
-                org.mockito.ArgumentMatchers.contains("tenantId=" + OTHER));
+            verify(auditLogPort).logFaceLivenessDecision(decision(userId, Event.FACE_EMBEDDING_ENROLL_UNPAIRED,
+                d -> UUID.fromString(OTHER).equals(d.tenantId()) && d.flow() == Flow.ENROLLMENT));
         }
 
         private void embeddingPathOn() {
@@ -745,8 +748,8 @@ class EnrollBiometricServiceTest {
 
             assertThat(response.isSuccess()).isTrue();
             verify(biometricService).enrollEmbedding("t-marmara", userId, embedding);
-            verify(auditLogPort).logSecurityEvent(eq(userId.toString()),
-                eq("FACE_EMBEDDING_ENROLL_UNPAIRED"), eq(null), org.mockito.ArgumentMatchers.contains("tenantId=t-marmara"));
+            verify(auditLogPort).logFaceLivenessDecision(decision(userId, Event.FACE_EMBEDDING_ENROLL_UNPAIRED,
+                d -> d.outcome() == Outcome.ACCEPTED && "AUDIT".equals(d.mode())));
         }
 
         @Test
@@ -774,6 +777,21 @@ class EnrollBiometricServiceTest {
             verify(biometricService, never()).enrollEmbedding(any(), any(), any());
             verify(biometricService, never()).enrollFace(any(), any(), any(), any(), any(), anyBoolean());
             verify(userRepository, never()).save(any());
+            verify(auditLogPort).logFaceLivenessDecision(decision(userId, Event.FACE_IMAGE_REQUIRED,
+                d -> d.flow() == Flow.ENROLLMENT && d.outcome() == Outcome.IMAGE_REQUESTED));
+        }
+
+        @Test
+        @DisplayName("a refused bio enrollment is not counted as an enrollment without a proof")
+        void audit_bioRefuses_recordedAsNoVerdict() {
+            embeddingPathOn();
+            when(biometricService.enrollEmbedding(eq("t-marmara"), eq(userId), eq(embedding)))
+                .thenReturn(Map.of("success", false, "message", "no"));
+
+            assertThatThrownBy(() -> enrollBiometricService.execute(embeddingCommand(false)))
+                .isInstanceOf(RuntimeException.class);
+            verify(auditLogPort).logFaceLivenessDecision(decision(userId, Event.FACE_EMBEDDING_ENROLL_UNPAIRED,
+                d -> d.outcome() == Outcome.NO_VERDICT));
         }
 
         @Test
@@ -787,9 +805,8 @@ class EnrollBiometricServiceTest {
 
             assertThat(response.isSuccess()).isTrue();
             verify(biometricService).enrollEmbedding("t-marmara", userId, embedding);
-            verify(auditLogPort).logSecurityEvent(eq(userId.toString()),
-                eq("FACE_EMBEDDING_ENROLL_ON_BEHALF"), eq(null),
-                org.mockito.ArgumentMatchers.contains("onBehalfOfOtherUser=true"));
+            verify(auditLogPort).logFaceLivenessDecision(decision(userId, Event.FACE_EMBEDDING_ENROLL_ON_BEHALF,
+                d -> d.outcome() == Outcome.ACCEPTED && "ENFORCE".equals(d.mode())));
         }
 
         @Test

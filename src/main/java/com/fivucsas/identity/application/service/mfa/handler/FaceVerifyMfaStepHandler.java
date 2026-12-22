@@ -4,11 +4,18 @@ import com.fivucsas.identity.application.port.output.AuditLogPort;
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
 import com.fivucsas.identity.application.service.ClientSideEmbeddingPolicy;
 import com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy;
+import com.fivucsas.identity.application.service.liveness.FaceVerdict;
 import com.fivucsas.identity.application.service.mfa.LivenessEmbeddingDigest;
+import com.fivucsas.identity.application.service.mfa.MfaFailureNotice;
 import com.fivucsas.identity.application.service.mfa.MfaFailureReasons;
 import com.fivucsas.identity.application.service.mfa.MfaStepResult;
 import com.fivucsas.identity.application.service.mfa.VerifyMfaStepHandler;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Event;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Evidence;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Flow;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Outcome;
 import com.fivucsas.identity.entity.MfaSession;
 import com.fivucsas.identity.entity.User;
 import lombok.RequiredArgsConstructor;
@@ -23,6 +30,8 @@ import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.function.Supplier;
 
 @Component
 @RequiredArgsConstructor
@@ -40,10 +49,6 @@ public class FaceVerifyMfaStepHandler implements VerifyMfaStepHandler {
 
     /** Non-terminal status asking the client to re-send the step with an image. */
     public static final String STATUS_FACE_IMAGE_REQUIRED = "FACE_IMAGE_REQUIRED";
-    static final String EVENT_UNPAIRED = "FACE_EMBEDDING_UNPAIRED";
-    static final String EVENT_REROUTED_TO_IMAGE = "FACE_EMBEDDING_REROUTED_TO_IMAGE";
-    static final String EVENT_IMAGE_REQUIRED = "FACE_IMAGE_REQUIRED";
-    static final String EVENT_PAIRED = "FACE_EMBEDDING_PAIRED";
 
     /** How (or why not) this FACE embedding is backed by an earlier bound PUZZLE. */
     enum Pairing {
@@ -82,7 +87,7 @@ public class FaceVerifyMfaStepHandler implements VerifyMfaStepHandler {
         // Cache user-id once to keep the entity.User boundary surface
         // (ArchUnit UserDomainBoundaryTest) at one call site per method —
         // matches the pattern in FaceAuthHandler.
-        java.util.UUID userId = user.getId();
+        UUID userId = user.getId();
 
         // ROUTING (Phase 5, sub-project A): when the client-side-embedding path is
         // ON for this tenant AND the payload carries a precomputed embedding (512
@@ -106,65 +111,92 @@ public class FaceVerifyMfaStepHandler implements VerifyMfaStepHandler {
         // FaceEmbeddingLivenessPolicy decides — BEFORE any matching, so the
         // response never reveals whether the face would have matched:
         //   OFF     → embedding path as before, no audit;
-        //   AUDIT   → paired: embedding path + FACE_EMBEDDING_PAIRED audit;
-        //             unpaired: embedding path + WARN + FACE_EMBEDDING_UNPAIRED audit;
-        //   ENFORCE → paired: embedding path + FACE_EMBEDDING_PAIRED audit;
+        //   AUDIT   → embedding path; a missing proof is only recorded;
+        //   ENFORCE → paired: embedding path;
         //             unpaired with an image in the same payload: the image path
-        //             (bio passive PAD), audit FACE_EMBEDDING_REROUTED_TO_IMAGE;
+        //             (bio passive PAD);
         //             unpaired, no image: a non-terminal FACE_IMAGE_REQUIRED
-        //             challenge (no strike, no completed method, no advance),
-        //             audit FACE_IMAGE_REQUIRED.
+        //             challenge (no strike, no completed method, no advance).
+        // In AUDIT and ENFORCE every decision, the plain image path included, writes
+        // ONE audit row AFTER the outcome is known (FaceLivenessDecision), so the
+        // report can tell a real person without a proof from a stranger who did not
+        // match. An acceptance on the image path of an ENFORCE tenant also needs the
+        // processor's own statement that it checked for a live person.
         // A PUZZLE completed AFTER FACE does not count (deliberate trade-off; no
         // production flow has that order).
         List<Double> embedding = extractEmbedding(data.get("embedding"));
         boolean embeddingPathEnabled =
                 clientSideEmbeddingPolicy.isEnabledForTenant(session.getTenantId());
+        Attempt attempt = new Attempt(session, userId, livenessPolicy.modeFor(session.getTenantId()));
+        String image = imageOf(data);
         if (embeddingPathEnabled && embedding != null && !embedding.isEmpty()) {
-            FaceEmbeddingLivenessPolicy.Mode mode = livenessPolicy.modeFor(session.getTenantId());
             Pairing pairing = pairingOf(session, embedding);
-            if (pairing == Pairing.PAIRED) {
-                if (mode != FaceEmbeddingLivenessPolicy.Mode.OFF) {
-                    audit(session, userId, EVENT_PAIRED, pairing);
-                }
-            } else if (mode == FaceEmbeddingLivenessPolicy.Mode.ENFORCE) {
-                String image = imageOf(data);
+            if (pairing != Pairing.PAIRED && attempt.enforced()) {
                 if (image != null) {
-                    audit(session, userId, EVENT_REROUTED_TO_IMAGE, pairing);
-                    log.info("AUDIT: unpaired FACE embedding ({}) re-routed to image path — userId={}, tenantId={}",
-                            pairing, userId, session.getTenantId());
-                    return verifyImage(userId, image);
+                    return verifyImage(attempt, Event.FACE_EMBEDDING_REROUTED_TO_IMAGE, pairing, image);
                 }
-                audit(session, userId, EVENT_IMAGE_REQUIRED, pairing);
-                log.info("AUDIT: unpaired FACE embedding ({}) refused, image capture required — userId={}, tenantId={}",
-                        pairing, userId, session.getTenantId());
+                record(attempt, Event.FACE_IMAGE_REQUIRED, pairing, Evidence.NONE, Outcome.IMAGE_REQUESTED);
                 return MfaStepResult.challenge(imageRequiredBody(session));
-            } else if (mode == FaceEmbeddingLivenessPolicy.Mode.AUDIT) {
-                log.warn("AUDIT: FACE embedding accepted without a bound liveness factor ({}) — userId={}, tenantId={}, step={}/{}",
-                        pairing, userId, session.getTenantId(), session.getCurrentStep(), session.getTotalSteps());
-                audit(session, userId, EVENT_UNPAIRED, pairing);
             }
-            String tenantId = session.getTenantId() != null ? session.getTenantId().toString() : null;
-            Map<String, Object> embeddingResult =
-                    biometricService.verifyEmbedding(tenantId, userId, embedding);
-            return interpretFaceResult(userId, embeddingResult, "embedding");
+            return verifyEmbedding(attempt, pairing, embedding);
         }
 
-        // --- Legacy image path (UNCHANGED) ---
-        String image = imageOf(data);
         if (image == null) {
             return MfaStepResult.fail(MfaFailureReasons.MISSING_FACE_IMAGE);
         }
-        return verifyImage(userId, image);
+        return verifyImage(attempt, Event.FACE_IMAGE_CHECKED, null, image);
+    }
+
+    /** One FACE submission and the policy mode that applies to it. */
+    private record Attempt(MfaSession session, UUID userId, FaceEmbeddingLivenessPolicy.Mode mode) {
+        boolean enforced() {
+            return mode == FaceEmbeddingLivenessPolicy.Mode.ENFORCE;
+        }
+    }
+
+    private MfaStepResult verifyEmbedding(Attempt attempt, Pairing pairing, List<Double> embedding) {
+        boolean paired = pairing == Pairing.PAIRED;
+        Event event = paired ? Event.FACE_EMBEDDING_PAIRED : Event.FACE_EMBEDDING_UNPAIRED;
+        UUID tenantId = attempt.session().getTenantId();
+        FaceVerdict verdict = ask(attempt, event, pairing, () -> biometricService.verifyEmbedding(
+                tenantId != null ? tenantId.toString() : null, attempt.userId(), embedding));
+        return conclude(attempt, event, pairing, verdict,
+                paired ? Evidence.ATTESTED_PUZZLE : Evidence.NONE);
     }
 
     /** The image path: bio /verify runs passive PAD on the frame, then matches. */
-    private MfaStepResult verifyImage(java.util.UUID userId, String image) {
+    private MfaStepResult verifyImage(Attempt attempt, Event event, Pairing pairing, String image) {
         byte[] bytes = Base64.getDecoder().decode(
                 image.contains(",") ? image.substring(image.indexOf(",") + 1) : image);
         MultipartFile faceFile = new InMemoryFaceImage(bytes);
 
-        Map<String, Object> faceResult = biometricService.verifyFace(userId, faceFile);
-        return interpretFaceResult(userId, faceResult, "image");
+        FaceVerdict verdict = ask(attempt, event, pairing,
+                () -> biometricService.verifyFace(attempt.userId(), faceFile));
+        if (attempt.enforced()) {
+            verdict = verdict.requirePhotoCheck();
+        }
+        return conclude(attempt, event, pairing, verdict, verdict.evidence());
+    }
+
+    /** Asks the processor; a call that throws is recorded as unavailable and stays an error. */
+    private FaceVerdict ask(Attempt attempt, Event event, Pairing pairing, Supplier<Map<String, Object>> call) {
+        try {
+            return FaceVerdict.of(call.get());
+        } catch (RuntimeException e) {
+            record(attempt, event, pairing, Evidence.NONE, Outcome.UNAVAILABLE);
+            throw e;
+        }
+    }
+
+    private MfaStepResult conclude(Attempt attempt, Event event, Pairing pairing,
+                                   FaceVerdict verdict, Evidence evidence) {
+        record(attempt, event, pairing, evidence, verdict.outcome());
+        if (verdict.accepted()) {
+            return MfaStepResult.ok();
+        }
+        log.warn("AUDIT: MFA face step refused ({}): {} — userId={}",
+                event, verdict.failureReason(), attempt.userId());
+        return MfaStepResult.fail(verdict.failureReason());
     }
 
     private static String imageOf(Map<String, Object> data) {
@@ -182,65 +214,28 @@ public class FaceVerifyMfaStepHandler implements VerifyMfaStepHandler {
         body.put("requiredInput", "image");
         body.put("currentStep", session.getCurrentStep());
         body.put("totalSteps", session.getTotalSteps());
-        body.put("message", "Face verification requires an image capture");
+        body.put("message", MfaFailureNotice.IMAGE_REQUIRED_MESSAGE);
         return body;
     }
 
     /**
-     * Best-effort audit row (tenant, user, step, user agent; never the embedding).
-     * An audit failure must never change the login outcome.
+     * Best-effort audit row (never the image or the embedding). An audit failure must
+     * never change the login outcome. OFF records nothing.
      */
-    private void audit(MfaSession session, java.util.UUID userId, String eventType, Pairing pairing) {
+    private void record(Attempt attempt, Event event, Pairing pairing, Evidence evidence, Outcome outcome) {
+        if (attempt.mode() == FaceEmbeddingLivenessPolicy.Mode.OFF) {
+            return;
+        }
+        MfaSession session = attempt.session();
         try {
-            String details = "tenantId=" + session.getTenantId()
-                    + ", step=" + session.getCurrentStep() + "/" + session.getTotalSteps()
-                    + ", pairing=" + pairing
-                    + ", userAgent=" + session.getUserAgent();
-            auditLogPort.logSecurityEvent(userId.toString(), eventType, session.getIpAddress(), details);
+            auditLogPort.logFaceLivenessDecision(new FaceLivenessDecision(
+                    session.getTenantId(), attempt.userId(), event, Flow.SIGN_IN, attempt.mode().name(),
+                    evidence, outcome, pairing != null ? pairing.name() : null,
+                    session.getCurrentStep() + "/" + session.getTotalSteps(),
+                    session.getIpAddress(), session.getUserAgent()));
         } catch (RuntimeException e) {
-            log.warn("Failed to write {} audit event for userId={}: {}", eventType, userId, e.getMessage());
+            log.warn("Failed to write {} audit event for userId={}: {}", event, attempt.userId(), e.getMessage());
         }
-    }
-
-    /**
-     * Shared verdict interpreter for both the image and embedding paths. Applies
-     * the exact same security rules to the bio response map:
-     * <ol>
-     *   <li>hard-fail on {@code error_code == SPOOF_DETECTED};</li>
-     *   <li>trust ONLY the bio processor's {@code verified} field (no client/
-     *       handler-side confidence fallback — fail-open vector, see
-     *       INVESTIGATION_FAILOPEN_2026-05-07.md F3 / BACKEND_REVIEW 2026-05-12 P0);</li>
-     *   <li>missing/null {@code verified} ⇒ hard reject, logged loudly.</li>
-     * </ol>
-     */
-    private MfaStepResult interpretFaceResult(java.util.UUID userId,
-                                              Map<String, Object> faceResult,
-                                              String pathLabel) {
-        // Anti-spoof: hard-fail if biometric-processor flagged the frame.
-        Object errorCode = faceResult.get("error_code");
-        if (errorCode instanceof String ec && "SPOOF_DETECTED".equals(ec)) {
-            log.warn("AUDIT: MFA face spoof detected ({} path) — userId={}", pathLabel, userId);
-            return MfaStepResult.fail(MfaFailureReasons.FACE_SPOOF_DETECTED);
-        }
-
-        // SECURITY (P0, BACKEND_REVIEW 2026-05-12): Trust ONLY the bio
-        // processor's `verified` field. The bio processor applies the adaptive
-        // aging threshold (VERIFICATION_THRESHOLD_AGED_*) server-side; a
-        // handler-side confidence fallback silently overrides that policy and is
-        // a fail-open vector. If `verified` is missing/null, treat it as a hard
-        // reject and log loudly.
-        Object verifiedClaim = faceResult.get("verified");
-        if (verifiedClaim == null) {
-            log.error("AUDIT: MFA face verify missing `verified` field ({} path) — userId={}, rejecting. response keys={}",
-                    pathLabel, userId, faceResult.keySet());
-            return MfaStepResult.fail(MfaFailureReasons.FACE_VERIFIER_NO_VERDICT);
-        }
-        boolean verified = Boolean.TRUE.equals(verifiedClaim)
-                || "true".equalsIgnoreCase(String.valueOf(verifiedClaim));
-        if (!verified) {
-            log.warn("AUDIT: MFA face verify failed ({} path, server verified=false) — userId={}", pathLabel, userId);
-        }
-        return verified ? MfaStepResult.ok() : MfaStepResult.fail(MfaFailureReasons.FACE_MISMATCH);
     }
 
     /**

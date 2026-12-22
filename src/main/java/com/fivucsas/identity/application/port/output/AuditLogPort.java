@@ -231,4 +231,10 @@ public interface AuditLogPort {
                                 String issuingCountry, String mrzFormat,
                                 boolean checksumValid,
                                 String ipAddress, String userAgent);
+
+    /**
+     * Records one decision about a face sample and its proof of a live person, under
+     * the tenant whose policy decided it. Never carries biometric data.
+     */
+    void logFaceLivenessDecision(com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision decision);
 }

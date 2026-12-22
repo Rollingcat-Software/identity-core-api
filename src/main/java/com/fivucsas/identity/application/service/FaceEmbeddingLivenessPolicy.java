@@ -4,6 +4,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -93,6 +94,11 @@ public class FaceEmbeddingLivenessPolicy {
         } catch (IllegalArgumentException e) {
             return globalMode;
         }
+    }
+
+    /** The tenants on the enforce list (they are enforced while the global mode is AUDIT). */
+    public Set<UUID> enforceTenantIds() {
+        return Collections.unmodifiableSet(enforceTenantIds);
     }
 
     static Mode parseMode(String raw) {

@@ -68,7 +68,7 @@ class BiometricProcessorContractTest {
             new Operation("POST", "/api/v1/verify",
                     Set.of("file", "user_id", "tenant_id", "client_embedding", "client_embeddings"),
                     Set.of(),
-                    Set.of("verified", "confidence", "distance", "threshold", "message")),
+                    Set.of("verified", "confidence", "distance", "threshold", "message", "liveness")),
             new Operation("POST", "/api/v1/verify-embedding",
                     Set.of("user_id", "embedding", "tenant_id"),
                     Set.of(),

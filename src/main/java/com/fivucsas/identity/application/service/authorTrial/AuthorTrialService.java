@@ -22,6 +22,11 @@ import com.fivucsas.identity.application.service.PuzzleLayerPolicy;
 import com.fivucsas.identity.application.service.PuzzleStepConfig;
 import com.fivucsas.identity.application.service.authorTrial.AuthorTrialInputSanitizer.SanitizedJson;
 import com.fivucsas.identity.domain.exception.NeedsEnrollmentException;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Event;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Evidence;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Flow;
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision.Outcome;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
 import com.fivucsas.identity.domain.model.auth.OperationType;
 import com.fivucsas.identity.domain.model.user.User;
@@ -68,8 +73,6 @@ public class AuthorTrialService implements AuthorTrialUseCase {
     static final String TRIAL_DIFFICULTY = "easy";
     static final int TRIAL_COUNT = 1;
     static final int EMBEDDING_DIM = 512;
-    static final String EVENT_ENROLL_UNPAIRED = "FACE_EMBEDDING_ENROLL_UNPAIRED";
-    static final String EVENT_IMAGE_REQUIRED = "FACE_IMAGE_REQUIRED";
     private static final Duration BIO_VERSION_TTL = Duration.ofMinutes(10);
 
     private final AuthorTrialStorePort store;
@@ -310,7 +313,8 @@ public class AuthorTrialService implements AuthorTrialUseCase {
             log.info("AUDIT: author-trial embedding enrollment refused, image required — "
                             + "participant={}, tenant={}, userId={}",
                     participant.code(), tenant, participant.userId());
-            recordEnrollAudit(participant.userId(), tenant, EVENT_IMAGE_REQUIRED, livenessMode);
+            recordEnrollAudit(participant.userId(), tenant, Event.FACE_IMAGE_REQUIRED,
+                    Outcome.IMAGE_REQUESTED, livenessMode);
             throw AuthorTrialException.conflict("TRIAL_ENROLL_IMAGE_REQUIRED",
                     "The face-embedding enrollment was refused; keep the trial tenant's "
                             + "face-embedding liveness mode at AUDIT/OFF");
@@ -319,17 +323,21 @@ public class AuthorTrialService implements AuthorTrialUseCase {
             log.warn("AUDIT: author-trial embedding enrolled without liveness evidence — "
                             + "participant={}, tenant={}, userId={}",
                     participant.code(), tenant, participant.userId());
-            recordEnrollAudit(participant.userId(), tenant, EVENT_ENROLL_UNPAIRED, livenessMode);
         }
 
         Map<String, Object> response;
         try {
             response = biometricService.enrollEmbedding(tenant.toString(), participant.userId(), embedding);
         } catch (RuntimeException e) {
+            recordEnrollAudit(participant.userId(), tenant, Event.FACE_EMBEDDING_ENROLL_UNPAIRED,
+                    Outcome.UNAVAILABLE, livenessMode);
             log.warn("author-trial enroll failed for {}: {}", participant.code(), e.getMessage());
             throw AuthorTrialException.upstream("TRIAL_ENROLL_FAILED", "Biometric enrollment failed");
         }
-        if (response == null || Boolean.FALSE.equals(response.get("success"))) {
+        boolean refused = response == null || Boolean.FALSE.equals(response.get("success"));
+        recordEnrollAudit(participant.userId(), tenant, Event.FACE_EMBEDDING_ENROLL_UNPAIRED,
+                refused ? Outcome.NO_VERDICT : Outcome.ACCEPTED, livenessMode);
+        if (refused) {
             String message = response == null ? "" : String.valueOf(response.getOrDefault("message", ""));
             if (message.contains("FACE_IMAGE_REQUIRED")) {
                 throw AuthorTrialException.conflict("TRIAL_ENROLL_IMAGE_REQUIRED",
@@ -380,15 +388,17 @@ public class AuthorTrialService implements AuthorTrialUseCase {
     // Helpers
     // ------------------------------------------------------------------
 
-    private void recordEnrollAudit(UUID userId, UUID tenant, String eventType,
+    /** Best-effort, like every liveness decision row; OFF records nothing. */
+    private void recordEnrollAudit(UUID userId, UUID tenant, Event event, Outcome outcome,
                                    FaceEmbeddingLivenessPolicy.Mode mode) {
+        if (mode == FaceEmbeddingLivenessPolicy.Mode.OFF) {
+            return;
+        }
         try {
-            auditLogPort.logSecurityEvent(userId.toString(), eventType, null,
-                    "tenantId=" + tenant + ", mode=" + mode.name().toLowerCase(Locale.ROOT)
-                            + ", participantEnrollment=author_trial");
+            auditLogPort.logFaceLivenessDecision(new FaceLivenessDecision(tenant, userId, event,
+                    Flow.ENROLLMENT, mode.name(), Evidence.NONE, outcome, null, null, null, null));
         } catch (RuntimeException e) {
-            log.warn("Failed to write {} audit event for userId={}: {}",
-                    eventType, userId, e.getMessage());
+            log.warn("Failed to write {} audit event for userId={}: {}", event, userId, e.getMessage());
         }
     }
 

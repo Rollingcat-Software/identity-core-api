@@ -1,5 +1,6 @@
 package com.fivucsas.identity.infrastructure.adapter;
 
+import com.fivucsas.identity.domain.model.liveness.FaceLivenessDecision;
 import com.fivucsas.identity.entity.AuditLog;
 import com.fivucsas.identity.repository.AuditLogRepository;
 import com.fivucsas.identity.repository.UserRepository;
@@ -61,6 +62,24 @@ class AuditLogAdapterTest {
         // existing users, so stub existsById=true; lenient() because
         // anonymous/null-user events never reach the check.
         lenient().when(userRepository.existsById(any())).thenReturn(true);
+    }
+
+    @Test
+    @DisplayName("a liveness decision is filed under the tenant that decided, as structured fields, without biometric data")
+    void livenessDecisionIsStructured() {
+        adapter.logFaceLivenessDecision(new FaceLivenessDecision(tenantId, userId,
+                FaceLivenessDecision.Event.FACE_EMBEDDING_UNPAIRED, FaceLivenessDecision.Flow.SIGN_IN, "AUDIT",
+                FaceLivenessDecision.Evidence.NONE, FaceLivenessDecision.Outcome.ACCEPTED,
+                "NO_PUZZLE", "2/2", "1.2.3.4", "Mozilla/5.0"));
+
+        AuditLog saved = captureSaved();
+        assertThat(saved.getTenantId()).isEqualTo(tenantId);
+        assertThat(saved.getUserId()).isEqualTo(userId);
+        assertThat(saved.getAction()).isEqualTo("FACE_EMBEDDING_UNPAIRED");
+        assertThat(saved.getUserAgent()).isEqualTo("Mozilla/5.0");
+        assertThat(saved.getMetadata()).containsExactlyInAnyOrderEntriesOf(java.util.Map.of(
+                "flow", "SIGN_IN", "mode", "AUDIT", "evidence", "NONE", "outcome", "ACCEPTED",
+                "client", "BROWSER", "pairing", "NO_PUZZLE", "step", "2/2", "tenantId", tenantId.toString()));
     }
 
     @Nested
