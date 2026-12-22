@@ -4,6 +4,7 @@ import com.fivucsas.identity.application.port.output.AuditLogPort;
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
 import com.fivucsas.identity.application.service.ClientSideEmbeddingPolicy;
 import com.fivucsas.identity.application.service.FaceEmbeddingLivenessPolicy;
+import com.fivucsas.identity.application.service.biometric.BiometricVerdict;
 import com.fivucsas.identity.application.service.mfa.LivenessEmbeddingDigest;
 import com.fivucsas.identity.application.service.mfa.MfaFailureReasons;
 import com.fivucsas.identity.application.service.mfa.MfaStepResult;
@@ -208,45 +209,32 @@ public class FaceVerifyMfaStepHandler implements VerifyMfaStepHandler {
         }
     }
 
-    /**
-     * Shared verdict interpreter for both the image and embedding paths. Applies
-     * the exact same security rules to the bio response map:
-     * <ol>
-     *   <li>hard-fail on {@code error_code == SPOOF_DETECTED};</li>
-     *   <li>trust ONLY the bio processor's {@code verified} field (no client/
-     *       handler-side confidence fallback — fail-open vector, see
-     *       INVESTIGATION_FAILOPEN_2026-05-07.md F3 / BACKEND_REVIEW 2026-05-12 P0);</li>
-     *   <li>missing/null {@code verified} ⇒ hard reject, logged loudly.</li>
-     * </ol>
-     */
+    /** Turns the processor's answer, read by {@link BiometricVerdict}, into the step's result. */
     private MfaStepResult interpretFaceResult(java.util.UUID userId,
                                               Map<String, Object> faceResult,
                                               String pathLabel) {
-        // Anti-spoof: hard-fail if biometric-processor flagged the frame.
-        Object errorCode = faceResult.get("error_code");
-        if (errorCode instanceof String ec && "SPOOF_DETECTED".equals(ec)) {
-            log.warn("AUDIT: MFA face spoof detected ({} path) — userId={}", pathLabel, userId);
-            return MfaStepResult.fail(MfaFailureReasons.FACE_SPOOF_DETECTED);
-        }
-
-        // SECURITY (P0, BACKEND_REVIEW 2026-05-12): Trust ONLY the bio
-        // processor's `verified` field. The bio processor applies the adaptive
-        // aging threshold (VERIFICATION_THRESHOLD_AGED_*) server-side; a
-        // handler-side confidence fallback silently overrides that policy and is
-        // a fail-open vector. If `verified` is missing/null, treat it as a hard
-        // reject and log loudly.
-        Object verifiedClaim = faceResult.get("verified");
-        if (verifiedClaim == null) {
-            log.error("AUDIT: MFA face verify missing `verified` field ({} path) — userId={}, rejecting. response keys={}",
-                    pathLabel, userId, faceResult.keySet());
-            return MfaStepResult.fail(MfaFailureReasons.FACE_VERIFIER_NO_VERDICT);
-        }
-        boolean verified = Boolean.TRUE.equals(verifiedClaim)
-                || "true".equalsIgnoreCase(String.valueOf(verifiedClaim));
-        if (!verified) {
-            log.warn("AUDIT: MFA face verify failed ({} path, server verified=false) — userId={}", pathLabel, userId);
-        }
-        return verified ? MfaStepResult.ok() : MfaStepResult.fail(MfaFailureReasons.FACE_MISMATCH);
+        return switch (BiometricVerdict.of(faceResult)) {
+            case VERIFIED -> MfaStepResult.ok();
+            case SPOOF -> {
+                log.warn("AUDIT: MFA face spoof detected ({} path) — userId={}, code={}",
+                        pathLabel, userId, faceResult.get("error_code"));
+                yield MfaStepResult.fail(MfaFailureReasons.FACE_SPOOF_DETECTED);
+            }
+            case NOT_VERIFIED -> {
+                log.warn("AUDIT: MFA face verify failed ({} path, server verified=false) — userId={}",
+                        pathLabel, userId);
+                yield MfaStepResult.fail(MfaFailureReasons.FACE_MISMATCH);
+            }
+            case NO_VERDICT -> {
+                log.error("AUDIT: MFA face verify without a verdict ({} path) — userId={}, rejecting. response={}",
+                        pathLabel, userId, faceResult == null ? null : faceResult.keySet());
+                yield MfaStepResult.fail(MfaFailureReasons.FACE_VERIFIER_NO_VERDICT);
+            }
+            case NOT_JUDGED -> {
+                log.warn("AUDIT: MFA face not judged, processor unavailable ({} path) — userId={}", pathLabel, userId);
+                yield MfaStepResult.unavailable();
+            }
+        };
     }
 
     /**

@@ -218,22 +218,20 @@ public class VerifyMfaStepService {
                         req.method(), awaiting.session().getUserId(), req.clientIp(), req.userAgent(), e);
                 boolean challengeRequest = awaiting.data() != null
                         && "challenge".equals(awaiting.data().get("action"));
-                if (isDomainStatusFailure(e)) {
-                    // AccountLocked (423), AccountNotActive (403), AuthMethodDisabled (4xx)
-                    // and OTP-exhausted (429) keep their own HTTP status.
-                    if (verified.reserved() && verified.outcome().isProvableSuccess()) {
-                        releaseReservationSafely(awaiting.user().getId(), awaiting.handler().supports(),
-                                "second transaction refused by a gate");
-                        auditFailedSafely(awaiting.session().getUserId().toString(), req.method(),
-                                "valid_code_not_applied_apply_failed", req.clientIp(), req.userAgent());
-                    }
-                    throw e;
-                }
-                if (verified.reserved() && verified.outcome().isProvableSuccess()) {
+                boolean noGuessLost = verified.reserved() && !verified.outcome().keepsReservation();
+                if (noGuessLost) {
                     releaseReservationSafely(awaiting.user().getId(), awaiting.handler().supports(),
                             "second transaction failed");
                     auditFailedSafely(awaiting.session().getUserId().toString(), req.method(),
-                            "valid_code_not_applied_apply_failed", req.clientIp(), req.userAgent());
+                            notAppliedReason(verified.outcome().result(), "apply_failed"),
+                            req.clientIp(), req.userAgent());
+                }
+                if (isDomainStatusFailure(e)) {
+                    // AccountLocked (423), AccountNotActive (403), AuthMethodDisabled (4xx)
+                    // and OTP-exhausted (429) keep their own HTTP status.
+                    throw e;
+                }
+                if (noGuessLost) {
                     return VerifyMfaStepResponse.retryableError("STEP_NOT_APPLIED",
                             "Verification could not be completed. Please try again.");
                 }
@@ -258,25 +256,33 @@ public class VerifyMfaStepService {
 
     /**
      * Settles the reservation of a remote attempt that ended without applying its
-     * verdict. A proven success (valid code) or a non-verdict challenge is given
-     * back and a valid code that was discarded is audited; a judged wrong guess
-     * keeps its reservation as the strike.
+     * verdict. A proven success (valid code), a challenge and a factor the verifier
+     * could not judge are given back, and a valid code that was discarded is audited;
+     * a judged wrong guess keeps its reservation as the strike.
      */
     private void settleRemoteAttempt(AwaitingRemoteVerification awaiting, RemoteVerification verified,
                                      StepAttempt attempt, VerifyMfaStepRequest req) {
-        if (!verified.reserved() || isStepApplied(attempt) || verified.outcome().isFailure()) {
+        if (!verified.reserved() || isStepApplied(attempt) || verified.outcome().keepsReservation()) {
             return;
         }
         MfaStepResult result = verified.outcome().result();
-        if (result == null || (!result.valid() && !result.isChallenge())) {
-            return;
-        }
         UUID userId = awaiting.user().getId();
         releaseReservationSafely(userId, awaiting.handler().supports(), "verdict not applied");
         if (result.valid()) {
             auditFailedSafely(awaiting.session().getUserId().toString(), req.method(),
-                    "valid_code_not_applied_" + notAppliedSuffix(attempt), req.clientIp(), req.userAgent());
+                    notAppliedReason(result, notAppliedSuffix(attempt)), req.clientIp(), req.userAgent());
         }
+    }
+
+    /**
+     * Audit reason for a verdict that was obtained but not applied. It names what was lost: only
+     * an accepted factor is a valid code; a challenge asked for more input and judged nothing.
+     */
+    private static String notAppliedReason(MfaStepResult result, String cause) {
+        if (result.valid()) {
+            return "valid_code_not_applied_" + cause;
+        }
+        return result.isChallenge() ? "challenge_not_delivered_" + cause : MfaFailureReasons.VERIFIER_UNAVAILABLE;
     }
 
     /** Exceptions that carry their own HTTP status (kept by the controller's handler). */
@@ -370,16 +376,12 @@ public class VerifyMfaStepService {
             return result;
         }
 
-        boolean isFailure() {
-            return failure != null;
-        }
-
-        /** Whether the handler proved the factor valid (a consumed valid code/verdict). */
-        boolean isProvableSuccess() {
-            if (failure != null || result == null) {
-                return false;
-            }
-            return result.valid() || result.isChallenge();
+        /**
+         * Whether the reserved attempt stays as a strike when this outcome was not applied: a
+         * judged failure, or a handler that threw (it may have judged the factor before).
+         */
+        boolean keepsReservation() {
+            return failure != null || result == null || result.isJudgedFailure();
         }
     }
 
@@ -638,6 +640,22 @@ public class VerifyMfaStepService {
             return new Finished(VerifyMfaStepResponse.passthrough(result.challengeResponse()));
         }
 
+        if (result.notJudged()) {
+            // Outage of the verifier: nobody looked at the factor, so it is no wrong
+            // guess and must not bring the user closer to a lock. Given back like a
+            // challenge above.
+            if (remote == null && reservationHeld) {
+                loginAccountStateGuard.releaseAttempt(userId, methodType);
+            }
+            log.warn("AUDIT: MFA step not judged, verifier unavailable — method: {}, userId={}, ip={}",
+                    req.method(), userId, req.clientIp());
+            effects.afterCompletion(() -> auditLogPort.logMfaStepFailed(userId.toString(), req.method(),
+                    MfaFailureReasons.VERIFIER_UNAVAILABLE, req.clientIp(), req.userAgent()));
+            return new Finished(VerifyMfaStepResponse.retryableError("VERIFIER_UNAVAILABLE",
+                    "This verification service is temporarily unavailable. Please try again later "
+                            + "or use another method."));
+        }
+
         if (!result.valid()) {
             String reason = result.failureReason() != null
                     ? result.failureReason()
@@ -651,17 +669,10 @@ public class VerifyMfaStepService {
             // SECURITY (2026-06-01): path-independent strike counter, scoped to THIS
             // method (defect K3). The reservation made before the factor check IS
             // this failure's strike: confirm and audit it, never increment again.
-            // A technical failure where the verifier returned no verdict at all
-            // judged no guess, so its reservation is given back instead.
-            boolean noGuessJudged = MfaFailureReasons.FACE_VERIFIER_NO_VERDICT.equals(reason);
             if (reservationHeld) {
-                if (noGuessJudged) {
-                    loginAccountStateGuard.releaseAttempt(userId, methodType);
-                } else {
-                    loginAccountStateGuard.recordReservedFailure(
-                            userId, methodType, email, req.clientIp(), effects);
-                }
-            } else if (!noGuessJudged) {
+                loginAccountStateGuard.recordReservedFailure(
+                        userId, methodType, email, req.clientIp(), effects);
+            } else {
                 effects.afterCompletion(() -> loginAccountStateGuard.recordFailedAttempt(
                         userId, methodType, email, req.clientIp()));
             }

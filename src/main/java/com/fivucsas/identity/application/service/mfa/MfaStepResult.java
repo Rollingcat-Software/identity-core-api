@@ -17,6 +17,10 @@ package com.fivucsas.identity.application.service.mfa;
  * generation) are signalled via {@link #challengeResponse()} — the orchestrator
  * short-circuits and returns it as-is without advancing the session.
  *
+ * <p>{@code notJudged} means the verifier could not judge the submitted factor (an outage).
+ * It is not a wrong guess, so the orchestrator gives the reserved attempt back and asks the
+ * user to try again later.
+ *
  * <p>{@code failureReason} is optional: when a handler sets it, that value is
  * the audit reason for the failed step (see {@link MfaFailureReasons}).
  */
@@ -24,14 +28,15 @@ public record MfaStepResult(
         boolean valid,
         java.util.Map<String, Object> challengeResponse,
         String failureReason,
-        Runnable onSuccess
+        Runnable onSuccess,
+        boolean notJudged
 ) {
     public MfaStepResult(boolean valid, java.util.Map<String, Object> challengeResponse) {
-        this(valid, challengeResponse, null, null);
+        this(valid, challengeResponse, null, null, false);
     }
 
     public MfaStepResult(boolean valid, java.util.Map<String, Object> challengeResponse, String failureReason) {
-        this(valid, challengeResponse, failureReason, null);
+        this(valid, challengeResponse, failureReason, null, false);
     }
 
     public static MfaStepResult ok() {
@@ -44,7 +49,7 @@ public record MfaStepResult(
      * verified after a remote SMS check). Never runs when the step is discarded.
      */
     public static MfaStepResult ok(Runnable onSuccess) {
-        return new MfaStepResult(true, null, null, onSuccess);
+        return new MfaStepResult(true, null, null, onSuccess, false);
     }
 
     public static MfaStepResult fail() {
@@ -60,8 +65,18 @@ public record MfaStepResult(
         return new MfaStepResult(false, null, failureReason);
     }
 
+    /** The verifier could not judge the factor (see {@link #notJudged()}). */
+    public static MfaStepResult unavailable() {
+        return new MfaStepResult(false, null, MfaFailureReasons.VERIFIER_UNAVAILABLE, null, true);
+    }
+
     public static MfaStepResult challenge(java.util.Map<String, Object> body) {
         return new MfaStepResult(false, body);
+    }
+
+    /** Whether the verifier judged the factor and refused it: the only outcome that is a strike. */
+    public boolean isJudgedFailure() {
+        return !valid && !isChallenge() && !notJudged;
     }
 
     public boolean isChallenge() {

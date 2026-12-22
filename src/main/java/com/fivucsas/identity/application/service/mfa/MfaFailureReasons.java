@@ -11,7 +11,15 @@ public final class MfaFailureReasons {
     public static final String FACE_MISMATCH = "face_mismatch";
     /** The biometric processor flagged the capture as a presentation attack. */
     public static final String FACE_SPOOF_DETECTED = "face_spoof_detected";
-    /** The biometric processor answered without a {@code verified} verdict (fail-closed). */
+    /**
+     * The verifier did not judge the factor (outage, timeout, overload). Not a wrong guess:
+     * the attempt is given back.
+     */
+    public static final String VERIFIER_UNAVAILABLE = "verifier_unavailable";
+    /**
+     * The biometric processor refused the request or answered without a {@code verified}
+     * verdict (fail-closed, counted as a failed attempt).
+     */
     public static final String FACE_VERIFIER_NO_VERDICT = "face_verifier_no_verdict";
     /** Neither a face image nor a usable embedding was submitted. */
     public static final String MISSING_FACE_IMAGE = "missing_face_image";

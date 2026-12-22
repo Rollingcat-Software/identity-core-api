@@ -1,5 +1,8 @@
 package com.fivucsas.identity.application.dto.command;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fivucsas.identity.application.service.biometric.EmbeddingFormat;
+import jakarta.validation.constraints.AssertTrue;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.Size;
@@ -47,6 +50,13 @@ public record VoiceEnrollEmbeddingRequest(
      * vector of any other length cannot be a valid template.
      */
     public static final int EMBEDDING_DIM = 256;
+
+    /** Finite numbers in a sane range; the length has its own constraint above. */
+    @AssertTrue(message = "embedding values must be finite and between -1000 and 1000")
+    @JsonIgnore
+    public boolean isEmbeddingUsable() {
+        return embedding == null || EmbeddingFormat.problemOfValues(embedding) == null;
+    }
 
     /** Null-safe optimize flag (absent ⇒ false, the plain append/average path). */
     public boolean optimizeOrDefault() {

@@ -2,6 +2,7 @@ package com.fivucsas.identity.application.service.mfa.handler;
 
 import com.fivucsas.identity.application.port.output.BiometricServicePort;
 import com.fivucsas.identity.application.service.ClientSideVoiceEmbeddingPolicy;
+import com.fivucsas.identity.application.service.biometric.BiometricVerdict;
 import com.fivucsas.identity.application.service.mfa.MfaStepResult;
 import com.fivucsas.identity.application.service.mfa.VerifyMfaStepHandler;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
@@ -57,9 +58,7 @@ public class VoiceVerifyMfaStepHandler implements VerifyMfaStepHandler {
             String tenantId = session.getTenantId() != null ? session.getTenantId().toString() : null;
             Map<String, Object> embeddingResult =
                     biometricService.verifyVoiceEmbedding(tenantId, userId, embedding);
-            return Boolean.TRUE.equals(embeddingResult.get("verified"))
-                    ? MfaStepResult.ok()
-                    : MfaStepResult.fail();
+            return interpretVoiceResult(embeddingResult);
         }
 
         // --- Legacy audio path (UNCHANGED) ---
@@ -68,9 +67,15 @@ public class VoiceVerifyMfaStepHandler implements VerifyMfaStepHandler {
             return MfaStepResult.fail();
         }
         Map<String, Object> result = biometricService.verifyVoice(userId, voiceData);
-        return Boolean.TRUE.equals(result.get("verified"))
-                ? MfaStepResult.ok()
-                : MfaStepResult.fail();
+        return interpretVoiceResult(result);
+    }
+
+    private static MfaStepResult interpretVoiceResult(Map<String, Object> answer) {
+        return switch (BiometricVerdict.of(answer)) {
+            case VERIFIED -> MfaStepResult.ok();
+            case NOT_JUDGED -> MfaStepResult.unavailable();
+            case NOT_VERIFIED, SPOOF, NO_VERDICT -> MfaStepResult.fail();
+        };
     }
 
     /**

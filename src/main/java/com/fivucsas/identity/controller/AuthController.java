@@ -1,5 +1,6 @@
 package com.fivucsas.identity.controller;
 
+import com.fivucsas.identity.application.service.biometric.BiometricVerdict;
 import com.fivucsas.identity.application.dto.command.AuthenticateUserCommand;
 import com.fivucsas.identity.application.dto.command.LogoutCommand;
 import com.fivucsas.identity.application.dto.command.RefreshTokenCommand;
@@ -596,6 +597,7 @@ public class AuthController {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", "Unknown auth method: " + method));
         }
 
+        BiometricVerdict biometricVerdict = null;
         try {
             boolean valid = switch (methodType) {
                 case TOTP -> {
@@ -634,31 +636,15 @@ public class AuthController {
                     MultipartFile faceFile = new InMemoryMultipartFile(
                             "file", "face.jpg", "image/jpeg", imageBytes);
                     Map<String, Object> faceResult = biometricService.verifyFace(faceUserId, faceFile);
-                    // Check spoof detection
-                    String errorCode2fa = faceResult.get("error_code") instanceof String ec ? ec : null;
-                    if ("SPOOF_DETECTED".equals(errorCode2fa)) {
-                        log.warn("AUDIT: 2FA face spoof detected — userId={}, ip={}",
-                                faceUserId, getClientIP(httpRequest));
-                        yield false;
-                    }
-                    // SECURITY (P0-#10): trust ONLY the bio processor's `verified` field.
-                    // No client-side confidence fallback — the bio processor already
-                    // applies adaptive aging thresholds (VERIFICATION_THRESHOLD_AGED_*).
-                    // See INVESTIGATION_FAILOPEN_2026-05-07.md F3.
-                    Object verified2fa = faceResult.get("verified");
-                    if (verified2fa == null) {
-                        log.error("AUDIT: 2FA face verify missing `verified` field — userId={}, ip={}, rejecting",
-                                faceUserId, getClientIP(httpRequest));
-                        yield false;
-                    }
-                    yield Boolean.TRUE.equals(verified2fa)
-                            || "true".equalsIgnoreCase(String.valueOf(verified2fa));
+                    biometricVerdict = BiometricVerdict.of(faceResult);
+                    yield biometricVerdict == BiometricVerdict.VERIFIED;
                 }
                 case VOICE -> {
                     String voiceData = (String) data.get("voiceData");
                     if (voiceData == null || voiceData.isBlank()) yield false;
                     Map<String, Object> voiceResult = biometricService.verifyVoice(user.getId(), voiceData);
-                    yield Boolean.TRUE.equals(voiceResult.get("verified"));
+                    biometricVerdict = BiometricVerdict.of(voiceResult);
+                    yield biometricVerdict == BiometricVerdict.VERIFIED;
                 }
                 case FINGERPRINT, HARDWARE_KEY -> {
                     // P0 FIX (Investigation 2026-05-07 F1): the previous implementation
@@ -720,10 +706,26 @@ public class AuthController {
                 auditLogPort.logTwoFactorVerified(user.getId().toString(), method, clientIp, ua);
                 return ResponseEntity.ok(Map.of("success", true, "message", "Two-factor authentication successful"));
             } else {
-                String reason = resolveFailureReason(methodType, data);
+                boolean notJudged = biometricVerdict == BiometricVerdict.NOT_JUDGED;
+                String reason;
+                if (notJudged) {
+                    reason = MfaFailureReasons.VERIFIER_UNAVAILABLE;
+                } else if (biometricVerdict == BiometricVerdict.SPOOF && methodType == AuthMethodType.FACE) {
+                    reason = MfaFailureReasons.FACE_SPOOF_DETECTED;
+                } else {
+                    reason = resolveFailureReason(methodType, data);
+                }
                 log.warn("AUDIT: 2FA failed — method: {}, reason: {}, userId={}, ip={}, userAgent={}",
                         method, reason, user.getId(), clientIp, ua);
                 auditLogPort.logTwoFactorFailed(user.getId().toString(), method, reason, clientIp, ua);
+                if (notJudged) {
+                    // Outage of the biometric processor: nobody looked at the sample, so
+                    // this is no failed verification (401) but a retry-later (503).
+                    return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                            .body(Map.of("success", false, "errorCode", "VERIFIER_UNAVAILABLE",
+                                    "message", "This verification service is temporarily unavailable. "
+                                            + "Please try again later."));
+                }
                 // P1 hygiene 2026-05-07: failed 2FA verification is an auth
                 // failure → HTTP 401 (was 200/success:false, hiding from
                 // 4xx-rate observability).

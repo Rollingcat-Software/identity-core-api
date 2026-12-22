@@ -1,5 +1,6 @@
 package com.fivucsas.identity.application.service.mfa;
 
+import com.fivucsas.identity.application.service.biometric.EmbeddingFormat;
 import com.fivucsas.identity.domain.model.auth.AuthMethodType;
 
 import java.util.List;
@@ -13,6 +14,10 @@ import java.util.Map;
  * inside the handler, after the attempt had already been reserved, and so cost a strike
  * for a request that judged no guess (five of them locked the factor). This validator
  * checks the shape up front so the service answers HTTP 400 with no reservation made.</p>
+ *
+ * <p>An embedding must also have the right length and finite numbers in a sane range
+ * ({@link EmbeddingFormat}): the comparison of a made-up vector with overflowing values
+ * must never decide a login.</p>
  */
 public final class MfaStepInputValidator {
 
@@ -33,11 +38,16 @@ public final class MfaStepInputValidator {
                 return key + " must be a string";
             }
         }
-        if (method == AuthMethodType.FACE || method == AuthMethodType.VOICE
-                || method == AuthMethodType.PUZZLE) {
-            Object embedding = data.get("embedding");
-            if (embedding != null && !(embedding instanceof List<?>)) {
+        EmbeddingFormat format = embeddingFormatOf(method);
+        Object embedding = data.get("embedding");
+        if (format != null && embedding != null) {
+            if (!(embedding instanceof List<?> values)) {
                 return "embedding must be a list of numbers";
+            }
+            // An empty list means "no embedding": the handler takes its other path.
+            String problem = values.isEmpty() ? null : format.problemOf(values);
+            if (problem != null) {
+                return problem;
             }
         }
         if (method == AuthMethodType.PUZZLE) {
@@ -51,6 +61,15 @@ public final class MfaStepInputValidator {
             }
         }
         return null;
+    }
+
+    /** The embedding a method accepts, or null when it takes none. A PUZZLE binds a face. */
+    private static EmbeddingFormat embeddingFormatOf(AuthMethodType method) {
+        return switch (method) {
+            case FACE, PUZZLE -> EmbeddingFormat.FACE;
+            case VOICE -> EmbeddingFormat.VOICE;
+            default -> null;
+        };
     }
 
     private static List<String> stringKeysOf(AuthMethodType method) {

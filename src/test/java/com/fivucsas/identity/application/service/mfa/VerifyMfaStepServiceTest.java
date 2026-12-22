@@ -454,7 +454,7 @@ class VerifyMfaStepServiceTest {
                 .thenReturn(MfaStepResult.fail(MfaFailureReasons.FACE_MISMATCH));
 
         // Embedding-path payload: no "image" key, exactly as the browser sends it.
-        service.execute(req("FACE", Map.of("embedding", List.of(0.1, 0.2))));
+        service.execute(req("FACE", Map.of("embedding", java.util.Collections.nCopies(512, 0.1))));
 
         verify(auditLogPort).logMfaStepFailed(eq(userId.toString()), eq("FACE"),
                 eq(MfaFailureReasons.FACE_MISMATCH), eq(CLIENT_IP), eq(UA));
@@ -476,7 +476,7 @@ class VerifyMfaStepServiceTest {
         when(authFlowRepository.findById(flowId)).thenReturn(Optional.of(flow));
         when(faceHandler.verify(eq(session), eq(user), any())).thenReturn(MfaStepResult.fail());
 
-        service.execute(req("FACE", Map.of("embedding", List.of(0.1, 0.2))));
+        service.execute(req("FACE", Map.of("embedding", java.util.Collections.nCopies(512, 0.1))));
 
         verify(auditLogPort).logMfaStepFailed(eq(userId.toString()), eq("FACE"),
                 eq(MfaFailureReasons.FACE_VERIFICATION_FAILED), eq(CLIENT_IP), eq(UA));
@@ -870,7 +870,7 @@ class VerifyMfaStepServiceTest {
     @org.junit.jupiter.api.Nested
     class FaceEmbeddingLivenessEnforce {
 
-        private final List<Double> embedding = List.of(0.1, 0.2, 0.3);
+        private final List<Double> embedding = java.util.Collections.nCopies(512, 0.1);
         private final String image = java.util.Base64.getEncoder().encodeToString("jpeg".getBytes());
 
         private com.fivucsas.identity.application.port.output.BiometricServicePort bio;
@@ -1408,7 +1408,7 @@ class VerifyMfaStepServiceTest {
         }
 
         @Test
-        void remoteTechnicalNoVerdict_givesTheReservationBack() {
+        void remoteAnswerWithoutAVerdict_keepsTheStrike() {
             MfaSession session = sessionAtStep(2, 2, "[\"PASSWORD\"]");
             when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN)).thenReturn(Optional.of(session));
             stubFaceRemote(MfaStepResult.fail(
@@ -1417,6 +1417,20 @@ class VerifyMfaStepServiceTest {
             VerifyMfaStepResponse result = service.execute(req("FACE", Map.of("image", "base64data")));
 
             assertThat(result.body()).containsEntry("status", "FAILED");
+            verify(loginAccountStateGuard).recordReservedFailure(eq(rUserId), eq(AuthMethodType.FACE), any(),
+                    eq(CLIENT_IP), any(com.fivucsas.identity.application.service.transaction.DeferredEffects.class));
+            verify(loginAccountStateGuard, never()).releaseAttempt(any(), any());
+        }
+
+        @Test
+        void remoteOutage_givesTheReservationBack_andAsksToRetry() {
+            MfaSession session = sessionAtStep(2, 2, "[\"PASSWORD\"]");
+            when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN)).thenReturn(Optional.of(session));
+            stubFaceRemote(MfaStepResult.unavailable());
+
+            VerifyMfaStepResponse result = service.execute(req("FACE", Map.of("image", "base64data")));
+
+            assertThat(result.body()).containsEntry("error", "VERIFIER_UNAVAILABLE").containsEntry("retryable", true);
             verify(loginAccountStateGuard).releaseAttempt(rUserId, AuthMethodType.FACE);
             verify(loginAccountStateGuard, never()).recordReservedFailure(any(), any(), any(), any(), any());
         }
@@ -1427,7 +1441,7 @@ class VerifyMfaStepServiceTest {
             when(mfaSessionRepository.findBySessionTokenForUpdate(SESSION_TOKEN)).thenReturn(Optional.of(session));
             stubFaceRemote(MfaStepResult.challenge(Map.of("status", "FACE_IMAGE_REQUIRED")));
 
-            VerifyMfaStepResponse result = service.execute(req("FACE", Map.of("embedding", List.of(0.1))));
+            VerifyMfaStepResponse result = service.execute(req("FACE", Map.of("embedding", java.util.Collections.nCopies(512, 0.1))));
 
             assertThat(result.body()).containsEntry("status", "FACE_IMAGE_REQUIRED");
             verify(loginAccountStateGuard).releaseAttempt(rUserId, AuthMethodType.FACE);
