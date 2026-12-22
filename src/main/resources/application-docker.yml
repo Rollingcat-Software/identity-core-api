@@ -52,7 +52,7 @@ redis:
 # Biometric Service
 biometric:
   service:
-    url: ${BIOMETRIC_SERVICE_URL:http://biometric-processor:8001}
+    url: ${BIOMETRIC_SERVICE_URL:http://biometric-processor:8001/api/v1}
 
 # Logging
 logging:

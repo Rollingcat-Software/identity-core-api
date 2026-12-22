@@ -5,11 +5,27 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.multipart.MultipartFile;
+
+import com.fivucsas.identity.application.port.output.BiometricServicePort;
+import com.fivucsas.identity.testsupport.ProcessorStub;
 
 import java.io.InputStream;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -18,8 +34,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * biometric-processor OpenAPI snapshot
  * ({@code src/test/resources/contracts/biometric-processor-openapi.json}).
  *
- * <p>Every path, HTTP method, request field and response field the adapter
- * relies on must exist in the snapshot. The snapshot is refreshed by hand from
+ * <p>The real adapter is driven, method by method, against a loopback server. What it
+ * put on the wire (HTTP method, path, query and body fields) must be exactly the
+ * {@link #OPERATIONS} below, and every one of those must exist in the snapshot. A wrong
+ * path in the adapter therefore fails here. The snapshot is refreshed by hand from
  * biometric-processor main; when its schema changes and the adapter does not,
  * this test fails.</p>
  *
@@ -139,6 +157,147 @@ class BiometricProcessorContractTest {
                     Set.of("verified", "binding_checked", "trace_digest"))
     );
 
+    private static final UUID USER_ID = UUID.fromString("11111111-2222-3333-4444-555555555555");
+    private static final UUID TENANT_ID = UUID.fromString("99999999-8888-7777-6666-555555555555");
+    private static final String PUZZLE_SESSION = "puzzle-session-token";
+    private static final Pattern MULTIPART_NAME = Pattern.compile("form-data; name=\"([^\"]+)\"");
+
+    /** What the adapter put on the wire for one operation, over all calls that used it. */
+    private record Observed(Set<String> bodyFields, Set<String> queryFields) {
+    }
+
+    private static final Map<String, Observed> OBSERVED = new TreeMap<>();
+    private static final Set<String> CALLED_PORT_METHODS = new TreeSet<>();
+
+    @BeforeAll
+    static void driveTheRealAdapter() throws Exception {
+        try (ProcessorStub processor = new ProcessorStub()) {
+            BiometricServiceAdapter adapter =
+                    new BiometricServiceAdapter(RestClient.builder(), processor.baseUrl(), "", 1000, 8000);
+            callEveryPortMethod(recordingCalls(adapter));
+            for (ProcessorStub.Request request : processor.requests()) {
+                Observed observed = OBSERVED.computeIfAbsent(
+                        request.method() + " " + template(request.path()),
+                        key -> new Observed(new TreeSet<>(), new TreeSet<>()));
+                observed.bodyFields().addAll(bodyFields(request));
+                observed.queryFields().addAll(queryFields(request));
+            }
+        }
+    }
+
+    private static void callEveryPortMethod(BiometricServicePort port) {
+        MultipartFile picture = new MockMultipartFile("file", "face.jpg", "image/jpeg", new byte[]{1, 2, 3});
+        List<MultipartFile> pictures = List.of(picture, picture);
+        String tenant = TENANT_ID.toString();
+        List<Double> face = Collections.nCopies(512, 0.1);
+        List<Double> voice = Collections.nCopies(256, 0.1);
+        Map<String, Object> challenge = Map.of("action", "BLINK", "metrics", Map.of(), "start_timestamp_ms", 1,
+                "end_timestamp_ms", 2, "confidence", 0.9);
+        Map<String, Object> ownedChallenge = new TreeMap<>(challenge);
+        ownedChallenge.putAll(Map.of("tenant_id", tenant, "user_id", USER_ID.toString()));
+
+        port.checkHealth();
+        port.enrollFace(USER_ID, picture, tenant, "[]", "[[]]");
+        port.enrollFace(USER_ID, picture, tenant, "[]", "[[]]", true);
+        port.enrollFaceMulti(USER_ID, pictures, tenant, "[]", "[[]]");
+        port.enrollFaceMulti(USER_ID, pictures, tenant, "[]", "[[]]", true);
+        port.verifyFace(USER_ID, picture);
+        port.verifyFace(USER_ID, picture, tenant, "[]", "[[]]");
+        port.searchFace(picture);
+        port.searchFace(picture, tenant, "[]", "[[]]");
+        port.verifyEmbedding(tenant, USER_ID, face);
+        port.enrollEmbedding(tenant, USER_ID, face);
+        port.enrollVoice(USER_ID, "UklGRg==");
+        port.enrollVoice(USER_ID, "UklGRg==", true);
+        port.verifyVoice(USER_ID, "UklGRg==");
+        port.checkOwnVoice(USER_ID, "UklGRg==");
+        port.searchVoice("UklGRg==");
+        port.verifyVoiceEmbedding(tenant, USER_ID, voice);
+        port.enrollVoiceEmbedding(tenant, USER_ID, voice, true);
+        port.deleteFace(USER_ID);
+        port.deleteVoice(USER_ID);
+        port.hasEnrollment(USER_ID, tenant);
+        port.voiceEnrollmentExists(USER_ID);
+        port.faceEnrollmentExists(USER_ID, tenant);
+        port.verifyNfcChipAuthenticity("c29k", Map.of("dg1", "ZGcx"));
+        port.generateLivenessPuzzle(USER_ID.toString(), "standard");
+        port.verifyLivenessPuzzle("puzzle-1", pictures);
+        port.verifyPuzzleChallenge(ownedChallenge);
+        port.createPuzzleSession(TENANT_ID, USER_ID, List.of("BLINK"), 1, "standard");
+        port.createPuzzleSession(TENANT_ID, USER_ID, List.of("BLINK"), 1, "standard", true);
+        port.submitPuzzleChallenge(PUZZLE_SESSION, challenge);
+        port.getPuzzleVerdict(PUZZLE_SESSION, USER_ID, TENANT_ID);
+        port.getPuzzleVerdictWithBinding(PUZZLE_SESSION, USER_ID, TENANT_ID, Map.of("frame", 1));
+        port.getPuzzleVerdictWithAttestedBinding(PUZZLE_SESSION, USER_ID, TENANT_ID, Map.of("frame", 1));
+    }
+
+    private static BiometricServicePort recordingCalls(BiometricServicePort adapter) {
+        return (BiometricServicePort) Proxy.newProxyInstance(BiometricServicePort.class.getClassLoader(),
+                new Class<?>[]{BiometricServicePort.class}, (proxy, method, args) -> {
+                    CALLED_PORT_METHODS.add(signature(method));
+                    return method.invoke(adapter, args);
+                });
+    }
+
+    private static String signature(Method method) {
+        return method.getName() + List.of(method.getParameterTypes());
+    }
+
+    private static String template(String path) {
+        return path.replaceFirst("/(enroll|voice|face)/" + USER_ID, "/$1/{user_id}")
+                .replace("/" + PUZZLE_SESSION, "/{session_id}");
+    }
+
+    private static Set<String> bodyFields(ProcessorStub.Request request) throws Exception {
+        if (request.body().isEmpty()) {
+            return Set.of();
+        }
+        if (request.contentType().startsWith("application/json")) {
+            return fieldNames(MAPPER.readTree(request.body()));
+        }
+        Set<String> names = new TreeSet<>();
+        Matcher matcher = MULTIPART_NAME.matcher(request.body());
+        while (matcher.find()) {
+            names.add(matcher.group(1));
+        }
+        return names;
+    }
+
+    private static Set<String> queryFields(ProcessorStub.Request request) {
+        Set<String> names = new TreeSet<>();
+        if (request.query() != null) {
+            for (String pair : request.query().split("&")) {
+                names.add(pair.substring(0, pair.indexOf('=')));
+            }
+        }
+        return names;
+    }
+
+    @Test
+    void everyPortMethod_IsDriven() {
+        Set<String> declared = new TreeSet<>();
+        for (Method method : BiometricServicePort.class.getDeclaredMethods()) {
+            if (Modifier.isPublic(method.getModifiers()) && !Modifier.isStatic(method.getModifiers())) {
+                declared.add(signature(method));
+            }
+        }
+        assertThat(CALLED_PORT_METHODS).isEqualTo(declared);
+    }
+
+    @Test
+    void whatTheAdapterSends_IsExactlyTheDeclaredOperations() {
+        Map<String, Observed> declared = new TreeMap<>();
+        for (Operation op : OPERATIONS) {
+            Set<String> body = new TreeSet<>(op.requestFields());
+            // The path variables are part of the URL, not of the body.
+            if (op.method().equals("DELETE") || op.method().equals("GET")) {
+                body.clear();
+            }
+            declared.put(op.method() + " " + op.path(), new Observed(body, new TreeSet<>(op.queryFields())));
+        }
+        assertThat(OBSERVED).isEqualTo(declared);
+    }
+
     @BeforeAll
     static void loadSpec() throws Exception {
         try (InputStream in = BiometricProcessorContractTest.class.getResourceAsStream(
@@ -161,7 +320,7 @@ class BiometricProcessorContractTest {
             assertThat(pathNode.isMissingNode())
                     .as("endpoint %s %s must exist in the snapshot", op.method(), op.path())
                     .isFalse();
-            assertThat(pathNode.path(op.method().toLowerCase()).isMissingNode())
+            assertThat(pathNode.path(op.method().toLowerCase(Locale.ROOT)).isMissingNode())
                     .as("method %s %s must exist in the snapshot", op.method(), op.path())
                     .isFalse();
         }
@@ -226,7 +385,7 @@ class BiometricProcessorContractTest {
     }
 
     private static JsonNode operationNode(Operation op) {
-        return spec.path("paths").path(op.path()).path(op.method().toLowerCase());
+        return spec.path("paths").path(op.path()).path(op.method().toLowerCase(Locale.ROOT));
     }
 
     private static JsonNode requestSchema(JsonNode operation) {

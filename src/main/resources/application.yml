@@ -395,6 +395,8 @@ biometric:
     interactive-read-timeout-ms: ${BIOMETRIC_SERVICE_INTERACTIVE_READ_TIMEOUT_MS:8000}
     long-running-read-timeout-ms: ${BIOMETRIC_SERVICE_LONG_RUNNING_READ_TIMEOUT_MS:30000}
     api-key: ${BIOMETRIC_SERVICE_API_KEY:}
+    # Applied to each lane of BiometricServiceAdapter on its own (login, interactive,
+    # enrollment, status), so 16 concurrent calls means 16 per lane.
     resilience:
       circuit-breaker:
         sliding-window-size: ${BIOMETRIC_SERVICE_CB_WINDOW_SIZE:20}
