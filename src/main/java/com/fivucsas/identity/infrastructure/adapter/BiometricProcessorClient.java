@@ -40,7 +40,7 @@ public class BiometricProcessorClient {
             @Value("${biometric.processor.url:${biometric.service.url:http://biometric-api:8001}}") String baseUrl,
             @Value("${biometric.service.api-key:}") String apiKey,
             @Value("${biometric.service.connect-timeout-ms:5000}") int connectTimeout,
-            @Value("${biometric.service.read-timeout-ms:30000}") int readTimeout) {
+            @Value("${biometric.service.long-running-read-timeout-ms:30000}") int readTimeout) {
 
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
         requestFactory.setConnectTimeout(connectTimeout);

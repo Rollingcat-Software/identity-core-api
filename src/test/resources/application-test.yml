@@ -76,7 +76,8 @@ cors:
 biometric:
   service:
     url: http://localhost:8000  # Mock/Test biometric service
-    timeout: 5000
+    interactive-read-timeout-ms: 5000
+    long-running-read-timeout-ms: 5000
 
 # Logging Configuration for Tests
 logging:

@@ -5,6 +5,7 @@ import com.fivucsas.identity.application.dto.response.AuthenticationResponse;
 import com.fivucsas.identity.application.port.input.AuthenticateUserUseCase;
 import com.fivucsas.identity.application.port.input.AuthorTrialUseCase;
 import com.fivucsas.identity.application.port.input.ManageEnrollmentUseCase;
+import com.fivucsas.identity.application.port.output.AuditLogPort;
 import com.fivucsas.identity.application.port.output.AuthFlowRepositoryPort;
 import com.fivucsas.identity.application.port.output.AuthorTrialStorePort;
 import com.fivucsas.identity.application.port.output.AuthorTrialStorePort.NewAttempt;
@@ -77,6 +78,7 @@ class AuthorTrialServiceTest {
     @Mock private PuzzleLayerPolicy puzzleLayerPolicy;
     @Mock private ClientSideEmbeddingPolicy clientSideEmbeddingPolicy;
     @Mock private FaceEmbeddingLivenessPolicy faceEmbeddingLivenessPolicy;
+    @Mock private AuditLogPort auditLogPort;
     @Mock private MfaSessionRepository mfaSessionRepository;
 
     private AuthorTrialProperties properties;
@@ -99,7 +101,7 @@ class AuthorTrialServiceTest {
         service = new AuthorTrialService(store, properties, guard, userDomainRepository,
                 authenticateUserUseCase, loginAccountStateGuard, manageEnrollmentUseCase,
                 biometricService, authFlowRepository, puzzleLayerPolicy,
-                clientSideEmbeddingPolicy, faceEmbeddingLivenessPolicy, mfaSessionRepository,
+                clientSideEmbeddingPolicy, faceEmbeddingLivenessPolicy, auditLogPort, mfaSessionRepository,
                 new ObjectMapper().findAndRegisterModules());
 
         p1 = new Participant(P1_ID, TENANT, "P1", P1_USER, Instant.parse("2026-11-20T10:00:00Z"));
@@ -331,6 +333,44 @@ class AuthorTrialServiceTest {
         verify(manageEnrollmentUseCase).completeEnrollment(P1_USER, AuthMethodType.FACE, "{}");
         verify(manageEnrollmentUseCase).completeEnrollment(P1_USER, AuthMethodType.PUZZLE, "{}");
         verify(store).markEnrolled(eq(P1_ID), any());
+    }
+
+    @Test
+    void enroll_UnderAudit_AcceptsAndRecordsUnpairedEmbedding() {
+        User target = user(P1_USER, "p1@trial.test");
+        when(userDomainRepository.findById(P1_USER)).thenReturn(Optional.of(target));
+        when(faceEmbeddingLivenessPolicy.modeFor(TENANT))
+                .thenReturn(FaceEmbeddingLivenessPolicy.Mode.AUDIT);
+        when(biometricService.enrollEmbedding(eq(TENANT.toString()), eq(P1_USER), any()))
+                .thenReturn(Map.of("success", true));
+
+        AuthorTrialUseCase.EnrollView view = service.enroll(new AuthorTrialUseCase.EnrollRequest(
+                "P1", java.util.Collections.nCopies(512, 0.1), "web-sha"));
+
+        assertThat(view.enrolled()).isTrue();
+        verify(biometricService).enrollEmbedding(eq(TENANT.toString()), eq(P1_USER), any());
+        verify(auditLogPort).logSecurityEvent(eq(P1_USER.toString()),
+                eq(AuthorTrialService.EVENT_ENROLL_UNPAIRED), isNull(),
+                org.mockito.ArgumentMatchers.contains("tenantId=" + TENANT));
+    }
+
+    @Test
+    void enroll_UnderEnforce_RefusesUnpairedEmbeddingBeforeBioCall() {
+        User target = user(P1_USER, "p1@trial.test");
+        when(userDomainRepository.findById(P1_USER)).thenReturn(Optional.of(target));
+        when(faceEmbeddingLivenessPolicy.modeFor(TENANT))
+                .thenReturn(FaceEmbeddingLivenessPolicy.Mode.ENFORCE);
+
+        assertThatThrownBy(() -> service.enroll(new AuthorTrialUseCase.EnrollRequest(
+                "P1", java.util.Collections.nCopies(512, 0.1), "web-sha")))
+                .isInstanceOf(AuthorTrialException.class)
+                .extracting(e -> ((AuthorTrialException) e).code())
+                .isEqualTo("TRIAL_ENROLL_IMAGE_REQUIRED");
+        verify(biometricService, never()).enrollEmbedding(any(), any(), any());
+        verify(manageEnrollmentUseCase, never()).completeEnrollment(any(), any(), anyString());
+        verify(auditLogPort).logSecurityEvent(eq(P1_USER.toString()),
+                eq(AuthorTrialService.EVENT_IMAGE_REQUIRED), isNull(),
+                org.mockito.ArgumentMatchers.contains("mode=enforce"));
     }
 
     @Test

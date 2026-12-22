@@ -64,7 +64,11 @@ class BiometricServiceAdapterTest {
 
         RestClient.Builder mutated = original.mutate();
         mockServer = MockRestServiceServer.bindTo(mutated).build();
-        restClientField.set(adapter, mutated.build());
+        RestClient mockClient = mutated.build();
+        restClientField.set(adapter, mockClient);
+        Field longRunningField = BiometricServiceAdapter.class.getDeclaredField("longRunningRestClient");
+        longRunningField.setAccessible(true);
+        longRunningField.set(adapter, mockClient);
 
         imageFile = new MockMultipartFile(
                 "file", "face.jpg", "image/jpeg", "fake-image-bytes".getBytes());

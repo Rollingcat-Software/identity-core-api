@@ -80,7 +80,6 @@ redis:
 biometric:
   service:
     url: http://localhost:8001
-    timeout: 30000
 
 # Logging (Verbose for development)
 logging:

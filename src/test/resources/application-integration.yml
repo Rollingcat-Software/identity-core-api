@@ -115,7 +115,8 @@ redis:
 biometric:
   service:
     url: http://localhost:8001
-    timeout: 5000
+    interactive-read-timeout-ms: 5000
+    long-running-read-timeout-ms: 5000
     api-key: test-key
 
 # Disable email sending

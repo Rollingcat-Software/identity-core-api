@@ -205,11 +205,17 @@ Request: `{"participantCode":"P1","embedding":[512 floats],"webVersion":"..."}`.
 Calls the real biometric `/enroll-embedding` path for the bound account, then
 completes the FACE and PUZZLE enrollments (the same bookkeeping the normal
 enrollment flow performs) and sets `author_trial_participants.enrolled_at`.
-Idempotent (re-enroll replaces/updates the template). If identity's
-face-embedding liveness mode is ENFORCE the bio call may answer
-`FACE_IMAGE_REQUIRED`; that surfaces as 409 with code
-`TRIAL_ENROLL_IMAGE_REQUIRED` (the runbook keeps the trial tenant in AUDIT/OFF
-for enrollment).
+Idempotent (re-enroll replaces/updates the template). The enrollment is
+embedding-only (no image), so it is subject to identity's
+`FaceEmbeddingLivenessPolicy` for the trial tenant before any bio call:
+under `AUDIT` it proceeds and records `FACE_EMBEDDING_ENROLL_UNPAIRED`;
+under `ENFORCE` it is refused with 409 `TRIAL_ENROLL_IMAGE_REQUIRED` (audit
+event `FACE_IMAGE_REQUIRED`) and the bio endpoint is not called. The policy
+has no per-tenant exemption from a global `ENFORCE` (only a global mode plus
+the `enforce-tenants` canary list while the global mode is `AUDIT`), so the
+trial tenant stays on `AUDIT`/`OFF` by keeping the global
+`app.auth.face-embedding-liveness.mode` at `AUDIT`/`OFF` (or by using the
+`enforce-tenants` list for non-trial tenants rather than global `ENFORCE`).
 
 ### 3.7 `GET /export?format=csv|json`
 
